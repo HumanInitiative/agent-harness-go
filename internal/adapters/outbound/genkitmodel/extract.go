@@ -7,6 +7,8 @@ import (
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
+
+	"github.com/HumanInitiative/agent-harness-go/internal/platform/budget"
 )
 
 // ExtractJSON asks the model for a JSON answer constrained by schema. It
@@ -24,15 +26,26 @@ func (a *Adapter) ExtractJSON(ctx context.Context, instruction, content, schema 
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("genkitmodel: extract: %w", err)
 	}
+	b := budget.FromContext(ctx)
+	if err := b.ConsumeModelCall(); err != nil {
+		return nil, fmt.Errorf("genkitmodel: extract: %w", err)
+	}
+	modelName := a.extractModel
+	if modelName == "" {
+		modelName = a.model
+	}
 
 	resp, err := genkit.Generate(ctx, a.g,
-		ai.WithModelName(a.model),
+		ai.WithModelName(modelName),
 		ai.WithSystemParts(ai.NewTextPart(instruction)),
 		ai.WithMessages(ai.NewUserTextMessage(content)),
 		ai.WithOutputSchema(schemaMap),
 	)
 	if err != nil {
 		return nil, classifyError(ctx, err)
+	}
+	if resp.Usage != nil {
+		b.AddUsage(resp.Usage.InputTokens, resp.Usage.OutputTokens)
 	}
 	return []byte(resp.Text()), nil
 }

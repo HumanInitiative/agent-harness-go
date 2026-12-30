@@ -148,3 +148,15 @@ func TestShortlistCommand_WarningsStayOutOfTheCSV(t *testing.T) {
 		t.Errorf("table:\n%s", out.String())
 	}
 }
+
+func TestSafeCSVCell_NeutralizesFormulas(t *testing.T) {
+	for _, in := range []string{"=CMD|'/C calc'!A0", "+1+1", "-2+3", "@SUM(A1)", "\t=1", "\r=1"} {
+		got := safeCSVCell(in)
+		if !strings.HasPrefix(got, "'") {
+			t.Errorf("safeCSVCell(%q) = %q, want leading quote", in, got)
+		}
+	}
+	if got := safeCSVCell("PT Contoh Energi"); got != "PT Contoh Energi" {
+		t.Errorf("safe CSV text altered: %q", got)
+	}
+}

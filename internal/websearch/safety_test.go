@@ -23,6 +23,7 @@ func TestIsPublicIP(t *testing.T) {
 		"::ffff:127.0.0.1", "::ffff:10.0.0.1", // IPv4-mapped forms must not slip through
 		"64:ff9b::a00:1", // NAT64 wrapping 10.0.0.1
 		"2001:db8::1",
+		"192.88.99.1", "2001::1", "2002:c0a8:101::1", "fec0::1",
 	}
 	for _, s := range blocked {
 		if IsPublicIP(netip.MustParseAddr(s)) {

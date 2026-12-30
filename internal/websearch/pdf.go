@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"time"
 )
 
@@ -46,12 +47,21 @@ func NewPDFToTextAt(path string, timeout time.Duration, maxOutputBytes int) *PDF
 
 // ExtractText implements PDFExtractor.
 func (p *PDFToText) ExtractText(ctx context.Context, path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("websearch: pdftotext: resolve path: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
-	var out bytes.Buffer
-	cmd := exec.CommandContext(ctx, p.path, "-enc", "UTF-8", "-q", path, "-")
+	var out, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, p.path, "-enc", "UTF-8", "-q", absPath, "-")
+	// Never inherit process environment (GEMINI_API_KEY, API_KEYS, REDIS_URL, etc.)
+	// when running pdftotext over untrusted PDFs.
+	cmd.Env = []string{"LC_ALL=C.UTF-8", "LANG=C.UTF-8", "PATH=/usr/bin:/bin"}
+	cmd.Stdin = nil
 	cmd.Stdout = &limitedBuffer{buf: &out, max: p.maxOutput}
+	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 4 << 10}
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("websearch: pdftotext: %w", err)
 	}

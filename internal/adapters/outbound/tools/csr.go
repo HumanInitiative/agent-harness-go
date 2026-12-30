@@ -117,7 +117,7 @@ func (t *FindCSRProspectsTool) Execute(ctx context.Context, args json.RawMessage
 		Query: strings.TrimSpace(in.Query), IncludeInactive: in.IncludeInactive, Limit: in.Limit,
 	})
 	if err != nil {
-		return "", fmt.Errorf("find_csr_prospects: %w", err)
+		return "", errors.New("find_csr_prospects: CSR index is temporarily unavailable")
 	}
 	if len(prospects) == 0 {
 		hint := ""
@@ -204,7 +204,7 @@ func (t *CheckCompanyTool) Execute(ctx context.Context, args json.RawMessage) (s
 
 	prospects, err := t.index.CheckCompany(ctx, in.Name, in.IncludeInactive)
 	if err != nil {
-		return "", fmt.Errorf("check_company: %w", err)
+		return "", errors.New("check_company: CSR index is temporarily unavailable")
 	}
 	var sb strings.Builder
 	if len(prospects) == 0 && t.lookup != nil {
@@ -218,7 +218,7 @@ func (t *CheckCompanyTool) Execute(ctx context.Context, args json.RawMessage) (s
 				"up. You may use web_search and web_fetch, but say that those findings are not yet verified in "+
 				"the CSR index.", in.Name), nil
 		case err != nil:
-			return "", fmt.Errorf("check_company: look up %q: %w", in.Name, err)
+			return "", fmt.Errorf("check_company: could not complete on-demand lookup for %q", in.Name)
 		}
 		prospects = result.Prospects
 		if result.Started {

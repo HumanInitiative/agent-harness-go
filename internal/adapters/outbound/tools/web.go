@@ -98,7 +98,7 @@ func (t *WebSearchTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		if errors.Is(err, websearch.ErrNoProvider) {
 			return "", errors.New("web_search: web search is temporarily unavailable; answer without it or try again later")
 		}
-		return "", fmt.Errorf("web_search: %w", err)
+		return "", errors.New("web_search: search failed due to an upstream error")
 	}
 	if len(results) == 0 {
 		return fmt.Sprintf("No web results found for %q.", in.Query), nil
@@ -196,7 +196,7 @@ func describeFetchError(err error) string {
 	var status *websearch.StatusError
 	switch {
 	case errors.Is(err, websearch.ErrSSRF), errors.Is(err, websearch.ErrInvalidURL):
-		return "this URL is not allowed (only public http/https pages can be fetched): " + err.Error()
+		return "this URL is not allowed (only public http/https pages can be fetched)"
 	case errors.Is(err, websearch.ErrBlocked):
 		return "the site blocks automated access (bot protection); look for the information in other sources, e.g. web_search results or the company's reports"
 	case errors.Is(err, websearch.ErrNotAllowedByRobots):
@@ -215,5 +215,5 @@ func describeFetchError(err error) string {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "the site took too long to respond"
 	}
-	return err.Error()
+	return "the page could not be fetched due to a network or upstream error"
 }

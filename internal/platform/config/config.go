@@ -10,12 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/HumanInitiative/agent-harness-go/internal/platform/caller"
 )
 
 // minAPIKeyLength rejects short, guessable keys. `openssl rand -hex 32`
@@ -32,23 +35,33 @@ type Config struct {
 	SwaggerEnabled  bool
 
 	// Access control.
-	APIKeys            []string // accepted X-API-Key values; secret
-	RateLimitPerMinute int      // sustained requests per minute per API key
-	RateLimitBurst     int      // short bursts allowed above the sustained rate
+	APIKeys                  []string            // accepted X-API-Key values; secret
+	APIKeyScopes             map[string][]string // key fingerprint -> granted scopes
+	TrustedProxyCIDRs        []string            // CIDRs allowed to supply forwarded client IP headers
+	RateLimitPerMinute       int                 // sustained requests per minute per API key
+	RateLimitBurst           int                 // short bursts allowed above the sustained rate
+	UnauthRateLimitPerMinute int                 // sustained unauthenticated/public requests per minute per IP
+	UnauthRateLimitBurst     int                 // short burst allowed per IP for unauthenticated/public requests
 
 	// Logging.
 	LogLevel  slog.Level
 	LogFormat string // "json" or "text"
 
 	// Model.
-	GeminiAPIKey string // secret
-	GenkitModel  string
+	GeminiAPIKey         string // secret
+	GenkitModel          string
+	GenkitRouterModel    string
+	GenkitExtractorModel string
+	AllowGenkitDev       bool
 
 	// Agent behaviour.
-	SystemPrompt    string
-	MaxToolTurns    int
-	MaxMessageChars int
-	HistoryWindow   int
+	SystemPrompt        string
+	MaxToolTurns        int
+	MaxToolCallsPerTurn int
+	MaxTotalToolCalls   int
+	MaxMessageChars     int
+	HistoryWindow       int
+	MultiAgentEnabled   bool
 
 	// Conversation store. MaxConversations bounds the in-memory store only;
 	// with Redis, bound it on the server (maxmemory + an eviction policy).
@@ -270,12 +283,21 @@ func (c Config) LogValue() slog.Value {
 		slog.Int64("max_request_bytes", c.MaxRequestBytes),
 		slog.Bool("swagger_enabled", c.SwaggerEnabled),
 		slog.Int("api_keys", len(c.APIKeys)),
+		slog.Int("scoped_api_keys", len(c.APIKeyScopes)),
+		slog.Int("trusted_proxy_cidrs", len(c.TrustedProxyCIDRs)),
 		slog.Int("rate_limit_per_minute", c.RateLimitPerMinute),
 		slog.Int("rate_limit_burst", c.RateLimitBurst),
+		slog.Int("unauth_rate_limit_per_minute", c.UnauthRateLimitPerMinute),
+		slog.Int("unauth_rate_limit_burst", c.UnauthRateLimitBurst),
 		slog.String("log_level", c.LogLevel.String()),
 		slog.String("log_format", c.LogFormat),
 		slog.String("genkit_model", c.GenkitModel),
+		slog.String("genkit_router_model", c.GenkitRouterModel),
+		slog.String("genkit_extractor_model", c.GenkitExtractorModel),
+		slog.Bool("multi_agent_enabled", c.MultiAgentEnabled),
 		slog.Int("max_tool_turns", c.MaxToolTurns),
+		slog.Int("max_tool_calls_per_turn", c.MaxToolCallsPerTurn),
+		slog.Int("max_total_tool_calls", c.MaxTotalToolCalls),
 		slog.Int("max_message_chars", c.MaxMessageChars),
 		slog.Int("history_window", c.HistoryWindow),
 		slog.Int("max_conversations", c.MaxConversations),
@@ -288,7 +310,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("csr_db_path", c.CSR.DBPath),
 		slog.Bool("csr_on_demand_enabled", c.CSR.OnDemandEnabled),
 		slog.Bool("report_tools_enabled", c.Report.ToolsEnabled),
-		slog.String("report_api_url", c.Report.APIURL),
+		slog.String("report_api_url", redactURL(c.Report.APIURL)),
 		slog.Bool("outreach_enabled", c.Outreach.Enabled),
 	)
 }
@@ -310,26 +332,44 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		MaxRequestBytes: int64(r.positiveInt("MAX_REQUEST_BYTES", 64*1024)),
 		SwaggerEnabled:  r.boolean("SWAGGER_ENABLED", false),
 
-		APIKeys:            r.list("API_KEYS"),
-		RateLimitPerMinute: r.positiveInt("RATE_LIMIT_PER_MINUTE", 30),
-		RateLimitBurst:     r.positiveInt("RATE_LIMIT_BURST", 10),
+		APIKeys:                  r.list("API_KEYS"),
+		TrustedProxyCIDRs:        r.list("TRUSTED_PROXY_CIDRS"),
+		RateLimitPerMinute:       r.positiveInt("RATE_LIMIT_PER_MINUTE", 30),
+		RateLimitBurst:           r.positiveInt("RATE_LIMIT_BURST", 10),
+		UnauthRateLimitPerMinute: r.positiveInt("UNAUTH_RATE_LIMIT_PER_MINUTE", 60),
+		UnauthRateLimitBurst:     r.positiveInt("UNAUTH_RATE_LIMIT_BURST", 20),
 
 		LogLevel:  r.level("LOG_LEVEL", slog.LevelInfo),
 		LogFormat: r.oneOf("LOG_FORMAT", "json", "json", "text"),
 
-		GeminiAPIKey: r.firstOf("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-		GenkitModel:  r.str("GENKIT_MODEL", "googleai/gemini-flash-latest"),
+		GeminiAPIKey:   r.firstOf("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+		GenkitModel:    r.str("GENKIT_MODEL", "googleai/gemini-flash-latest"),
+		AllowGenkitDev: r.boolean("ALLOW_GENKIT_DEV", false),
 
-		SystemPrompt:    r.str("SYSTEM_PROMPT", defaultSystemPrompt),
-		MaxToolTurns:    r.positiveInt("MAX_TOOL_TURNS", 4),
-		MaxMessageChars: r.positiveInt("MAX_MESSAGE_CHARS", 8000),
-		HistoryWindow:   r.nonNegativeInt("HISTORY_WINDOW_MESSAGES", 20),
+		SystemPrompt:        r.str("SYSTEM_PROMPT", defaultSystemPrompt),
+		MaxToolTurns:        r.positiveInt("MAX_TOOL_TURNS", 4),
+		MaxToolCallsPerTurn: r.positiveInt("MAX_TOOL_CALLS_PER_TURN", 12),
+		MaxTotalToolCalls:   r.positiveInt("MAX_TOTAL_TOOL_CALLS", 24),
+		MaxMessageChars:     r.positiveInt("MAX_MESSAGE_CHARS", 8000),
+		HistoryWindow:       r.nonNegativeInt("HISTORY_WINDOW_MESSAGES", 20),
+		MultiAgentEnabled:   r.boolean("MULTI_AGENT_ENABLED", true),
 
 		MaxConversations: r.positiveInt("MAX_CONVERSATIONS", 10000),
 		ConversationTTL:  r.minutes("CONVERSATION_TTL_MINUTES", 24*60),
 
 		RedisURL:       r.str("REDIS_URL", ""),
 		RedisKeyPrefix: r.str("REDIS_KEY_PREFIX", "harness:"),
+	}
+	cfg.GenkitRouterModel = r.str("GENKIT_ROUTER_MODEL", cfg.GenkitModel)
+	cfg.GenkitExtractorModel = r.str("GENKIT_EXTRACTOR_MODEL", cfg.GenkitModel)
+	cfg.APIKeyScopes = parseAPIKeyScopes(&r, r.list("API_KEY_SCOPES"))
+	for _, cidr := range cfg.TrustedProxyCIDRs {
+		if _, err := netip.ParsePrefix(cidr); err != nil {
+			r.fail(fmt.Sprintf("TRUSTED_PROXY_CIDRS: %q is not a valid CIDR prefix", cidr))
+		}
+	}
+	if strings.EqualFold(r.str("GENKIT_ENV", ""), "dev") && !cfg.AllowGenkitDev {
+		r.fail("GENKIT_ENV=dev is forbidden unless ALLOW_GENKIT_DEV=true")
 	}
 	cfg.Web = loadWeb(&r, cfg.RequestTimeout)
 	cfg.CSR = loadCSR(&r)
@@ -389,10 +429,15 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 	if len(cfg.APIKeys) == 0 {
 		r.fail("API_KEYS is required (comma-separated; generate one with `openssl rand -hex 32`)")
 	}
+	seenKeys := make(map[string]struct{}, len(cfg.APIKeys))
 	for i, k := range cfg.APIKeys {
 		if len(k) < minAPIKeyLength {
 			r.fail(fmt.Sprintf("API_KEYS entry %d is %d characters; the minimum is %d", i+1, len(k), minAPIKeyLength))
 		}
+		if _, dup := seenKeys[k]; dup {
+			r.fail(fmt.Sprintf("API_KEYS entry %d is duplicated", i+1))
+		}
+		seenKeys[k] = struct{}{}
 	}
 	if cfg.RedisURL != "" {
 		// Never echo the value: it can carry a password.
@@ -600,4 +645,53 @@ func (r *reader) level(key string, def slog.Level) slog.Level {
 		return def
 	}
 	return lvl
+}
+
+var knownScopes = map[string]bool{
+	caller.ScopeChat:      true,
+	caller.ScopeReports:   true,
+	caller.ScopeOutreach:  true,
+	caller.ScopeCSRReview: true,
+	caller.ScopeAll:       true,
+}
+
+func parseAPIKeyScopes(r *reader, entries []string) map[string][]string {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(entries))
+	for _, entry := range entries {
+		id, rawScopes, ok := strings.Cut(entry, "=")
+		id = strings.ToLower(strings.TrimSpace(id))
+		if !ok || !keyFingerprintPattern.MatchString(id) {
+			r.fail(fmt.Sprintf("API_KEY_SCOPES: %q must have format <12-hex-fingerprint>=<scope1|scope2>", entry))
+			continue
+		}
+		var scopes []string
+		for _, s := range strings.Split(rawScopes, "|") {
+			s = strings.ToLower(strings.TrimSpace(s))
+			if !knownScopes[s] {
+				r.fail(fmt.Sprintf("API_KEY_SCOPES: unknown scope %q for key %s (allowed: chat, reports, outreach, csr:review, *)", s, id))
+				continue
+			}
+			scopes = append(scopes, s)
+		}
+		if len(scopes) == 0 {
+			r.fail(fmt.Sprintf("API_KEY_SCOPES: key %s must have at least one valid scope", id))
+			continue
+		}
+		out[id] = scopes
+	}
+	return out
+}
+
+func redactURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	return u.Redacted()
 }

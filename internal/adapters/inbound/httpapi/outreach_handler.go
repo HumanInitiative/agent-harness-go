@@ -7,20 +7,36 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/HumanInitiative/agent-harness-go/internal/application/prospecting"
 	"github.com/HumanInitiative/agent-harness-go/internal/domain/outreach"
 	"github.com/HumanInitiative/agent-harness-go/internal/ports/outbound"
 )
 
+const defaultMaxSyncOutreach = 2
+
 // OutreachHandler exposes prospecting.Service over HTTP.
 type OutreachHandler struct {
-	service *prospecting.Service
-	logger  *slog.Logger
+	service   *prospecting.Service
+	jobs      *prospecting.JobManager
+	syncLimit *ConcurrencyLimiter
+	logger    *slog.Logger
 }
 
 // NewOutreachHandler builds an OutreachHandler around the use case.
 func NewOutreachHandler(service *prospecting.Service, logger *slog.Logger) *OutreachHandler {
-	return &OutreachHandler{service: service, logger: logger}
+	return &OutreachHandler{
+		service:   service,
+		syncLimit: NewConcurrencyLimiter(defaultMaxSyncOutreach),
+		logger:    logger,
+	}
+}
+
+// WithJobs enables async outreach submissions (async=true) and job polling.
+func (h *OutreachHandler) WithJobs(jobs *prospecting.JobManager) *OutreachHandler {
+	h.jobs = jobs
+	return h
 }
 
 // ServeHTTP handles POST /api/v1/outreach.
@@ -36,17 +52,19 @@ func NewOutreachHandler(service *prospecting.Service, logger *slog.Logger) *Outr
 //	@Produce		json
 //	@Produce		application/vnd.openxmlformats-officedocument.wordprocessingml.document
 //	@Security		ApiKeyAuth
-//	@Param			request	body		OutreachRequest		true	"Outreach request"
-//	@Success		200		{object}	OutreachResponse	"format json"
-//	@Success		200		{file}		file				"format docx"
-//	@Failure		400		{object}	ErrorResponse		"invalid_request: malformed body, missing focus area, bad limit or format"
-//	@Failure		401		{object}	ErrorResponse		"unauthorized: missing or invalid X-API-Key"
-//	@Failure		413		{object}	ErrorResponse		"request_too_large"
-//	@Failure		422		{object}	ErrorResponse		"no_prospects: no indexed company fits the program"
-//	@Failure		429		{object}	ErrorResponse		"rate_limited: see Retry-After header"
-//	@Failure		500		{object}	ErrorResponse		"internal_error"
-//	@Failure		503		{object}	ErrorResponse		"model_unavailable: see Retry-After header"
-//	@Failure		504		{object}	ErrorResponse		"timeout"
+//	@Param			request	body		OutreachRequest			true	"Outreach request"
+//	@Success		200		{object}	OutreachResponse		"format json"
+//	@Success		200		{file}		file					"format docx"
+//	@Success		202		{object}	OutreachJobAcceptedDTO	"async true"
+//	@Failure		400		{object}	ErrorResponse			"invalid_request: malformed body, missing focus area, bad limit or format"
+//	@Failure		401		{object}	ErrorResponse			"unauthorized: missing or invalid X-API-Key"
+//	@Failure		403		{object}	ErrorResponse			"forbidden: missing outreach scope"
+//	@Failure		413		{object}	ErrorResponse			"request_too_large"
+//	@Failure		422		{object}	ErrorResponse			"no_prospects: no indexed company fits the program"
+//	@Failure		429		{object}	ErrorResponse			"rate_limited: see Retry-After header"
+//	@Failure		500		{object}	ErrorResponse			"internal_error"
+//	@Failure		503		{object}	ErrorResponse			"model_unavailable: see Retry-After header"
+//	@Failure		504		{object}	ErrorResponse			"timeout"
 //	@Router			/api/v1/outreach [post]
 func (h *OutreachHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var req OutreachRequest
@@ -70,6 +88,37 @@ func (h *OutreachHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Name: p.Name, Description: p.Description, FocusAreas: p.FocusAreas, Regions: p.Regions, ProgramTypes: p.ProgramTypes,
 		}
 	}
+	if req.Async {
+		if h.jobs == nil {
+			writeError(w, r, http.StatusBadRequest, codeInvalidRequest, "async outreach jobs are not enabled")
+			return
+		}
+		job, err := h.jobs.Submit(r.Context(), in, format)
+		if errors.Is(err, prospecting.ErrJobQueueFull) {
+			w.Header().Set("Retry-After", "5")
+			writeError(w, r, http.StatusTooManyRequests, codeRateLimited, "too many outreach jobs in progress, retry later")
+			return
+		}
+		if err != nil {
+			h.writeError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, OutreachJobAcceptedDTO{
+			JobID:   job.ID,
+			Status:  string(job.Status),
+			PollURL: "/api/v1/outreach/jobs/" + job.ID,
+		})
+		return
+	}
+
+	release, ok := h.syncLimit.TryAcquire(apiKeyIDFrom(r.Context()))
+	if !ok {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, r, http.StatusTooManyRequests, codeRateLimited, "too many concurrent outreach requests for this API key, retry later")
+		return
+	}
+	defer release()
+
 	list, err := h.service.Run(r.Context(), in)
 	if err != nil {
 		h.writeError(w, r, err)
@@ -80,6 +129,61 @@ func (h *OutreachHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, toOutreachResponse(list))
 		return
 	}
+	h.writeDOCX(w, r, list, format)
+}
+
+// JobStatus handles GET /api/v1/outreach/jobs/{id}.
+//
+//	@Summary	Poll an async outreach job
+//	@Tags		outreach
+//	@Produce	json
+//	@Produce	application/vnd.openxmlformats-officedocument.wordprocessingml.document
+//	@Security	ApiKeyAuth
+//	@Param		id		path		string	true	"Job ID"
+//	@Param		format	query		string	false	"Response format: json or docx"
+//	@Success	200		{object}	OutreachJobStatusDTO
+//	@Success	200		{file}		file			"format docx when completed"
+//	@Failure	401		{object}	ErrorResponse	"unauthorized"
+//	@Failure	403		{object}	ErrorResponse	"forbidden"
+//	@Failure	404		{object}	ErrorResponse	"not_found"
+//	@Router		/api/v1/outreach/jobs/{id} [get]
+func (h *OutreachHandler) JobStatus(w http.ResponseWriter, r *http.Request) {
+	if h.jobs == nil {
+		writeError(w, r, http.StatusNotFound, codeNotFound, "no such endpoint")
+		return
+	}
+	job, err := h.jobs.Get(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, prospecting.ErrJobNotFound) {
+		writeError(w, r, http.StatusNotFound, codeNotFound, "outreach job not found")
+		return
+	}
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "get outreach job failed", "error", err)
+		writeError(w, r, http.StatusInternalServerError, codeInternal, "internal server error")
+		return
+	}
+	out := OutreachJobStatusDTO{JobID: job.ID, Status: string(job.Status)}
+	switch job.Status {
+	case prospecting.JobCompleted:
+		if job.Result != nil {
+			format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+			if format == "" {
+				format = job.Format
+			}
+			if format != "" && format != reportFormatJSON {
+				h.writeDOCX(w, r, *job.Result, format)
+				return
+			}
+			resp := toOutreachResponse(*job.Result)
+			out.Result = &resp
+		}
+	case prospecting.JobFailed:
+		out.Error = safeJobErrorMessage(job.Err)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *OutreachHandler) writeDOCX(w http.ResponseWriter, r *http.Request, list outreach.Shortlist, format string) {
 	file, err := h.service.Render(list, format)
 	if err != nil {
 		h.writeError(w, r, err)
@@ -90,6 +194,19 @@ func (h *OutreachHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(file.Data) // the status is sent; a write error is a gone client
+}
+
+func safeJobErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, prospecting.ErrInvalidInput), errors.Is(err, prospecting.ErrUnknownFormat), errors.Is(err, prospecting.ErrNoProspects):
+		return err.Error()
+	case errors.Is(err, outbound.ErrProgramNotFound):
+		return "no program with that id in the catalog"
+	case errors.Is(err, outbound.ErrModelUnavailable):
+		return "the model provider is temporarily unavailable, retry later"
+	default:
+		return "outreach job failed due to an internal error"
+	}
 }
 
 func (h *OutreachHandler) writeError(w http.ResponseWriter, r *http.Request, err error) {

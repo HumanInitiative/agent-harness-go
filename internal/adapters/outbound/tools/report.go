@@ -72,7 +72,7 @@ func (t *ReportFiguresTool) Execute(ctx context.Context, args json.RawMessage) (
 		return "", fmt.Errorf("get_report_figures: no program with id %q", in.ProgramID)
 	}
 	if err != nil {
-		return "", fmt.Errorf("get_report_figures: %w", err)
+		return "", errors.New("get_report_figures: donation data source is temporarily unavailable")
 	}
 	if err := fig.Validate(); err != nil {
 		return "", fmt.Errorf("get_report_figures: data source returned unusable figures: %w", err)

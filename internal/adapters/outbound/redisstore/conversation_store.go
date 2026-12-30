@@ -46,8 +46,9 @@ func (s *ConversationStore) key(id string) string { return s.opts.KeyPrefix + id
 // struct so a change to conversation.Message cannot silently change what is
 // already sitting in Redis.
 type stored struct {
-	Role    string `json:"r"`
-	Content string `json:"c"`
+	Role        string `json:"r"`
+	Content     string `json:"c"`
+	ToolSummary string `json:"ts,omitempty"`
 }
 
 // History implements outbound.ConversationStore.
@@ -62,7 +63,7 @@ func (s *ConversationStore) History(ctx context.Context, conversationID string) 
 		if err := json.Unmarshal([]byte(item), &m); err != nil {
 			return nil, fmt.Errorf("redisstore: decode message: %w", err)
 		}
-		out = append(out, conversation.Message{Role: conversation.Role(m.Role), Content: m.Content})
+		out = append(out, conversation.Message{Role: conversation.Role(m.Role), Content: m.Content, ToolSummary: m.ToolSummary})
 	}
 	return out, nil
 }
@@ -74,7 +75,7 @@ func (s *ConversationStore) Append(ctx context.Context, conversationID string, m
 	}
 	values := make([]any, len(messages))
 	for i, m := range messages {
-		b, err := json.Marshal(stored{Role: string(m.Role), Content: m.Content})
+		b, err := json.Marshal(stored{Role: string(m.Role), Content: m.Content, ToolSummary: m.ToolSummary})
 		if err != nil {
 			return fmt.Errorf("redisstore: encode message: %w", err)
 		}

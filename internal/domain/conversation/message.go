@@ -17,11 +17,11 @@ const (
 	RoleAssistant Role = "assistant"
 )
 
-// Message is one turn of a conversation. It carries only the final text of
-// a turn — how the model arrived at that text (which tools it called) is
-// reported separately via outbound.ToolCallRecord and is not stored as
-// history.
+// Message is one turn of a conversation. ToolSummary optionally carries a
+// compact, PII-safe summary of tools invoked during an assistant turn (tool
+// names and safe key identifiers, never raw web content).
 type Message struct {
-	Role    Role
-	Content string
+	Role        Role
+	Content     string
+	ToolSummary string
 }

@@ -31,6 +31,24 @@ type ToolCallDTO struct {
 	DurationMS int64 `json:"duration_ms" example:"12"`
 }
 
+// AgentTraceStepDTO describes one specialist execution inside a chat turn.
+type AgentTraceStepDTO struct {
+	Specialist   string `json:"specialist" example:"reporting"`
+	Task         string `json:"task,omitempty"`
+	ToolCalls    int    `json:"tool_calls" example:"1"`
+	DurationMS   int64  `json:"duration_ms" example:"420"`
+	InputTokens  int    `json:"input_tokens" example:"500"`
+	OutputTokens int    `json:"output_tokens" example:"120"`
+}
+
+// AgentTraceDTO summarizes how the multi-agent orchestrator handled a turn.
+type AgentTraceDTO struct {
+	Mode       string              `json:"mode" enums:"single,parallel" example:"single"`
+	Specialist string              `json:"specialist" example:"reporting"`
+	Reason     string              `json:"reason,omitempty"`
+	Steps      []AgentTraceStepDTO `json:"steps"`
+}
+
 // ChatResponse is the successful response body for POST /api/v1/chat.
 type ChatResponse struct {
 	// ConversationID identifies the conversation; send it back on the next
@@ -41,13 +59,15 @@ type ChatResponse struct {
 	// ToolCalls lists every tool the agent invoked, in order. Empty when it
 	// answered directly.
 	ToolCalls []ToolCallDTO `json:"tool_calls"`
+	// AgentTrace summarizes multi-agent routing when enabled.
+	AgentTrace *AgentTraceDTO `json:"agent_trace,omitempty"`
 }
 
 // ErrorResponse is the body of every non-2xx response.
 type ErrorResponse struct {
 	// Code is a stable, machine-readable error identifier. Clients should
 	// branch on Code, never on Error.
-	Code string `json:"code" example:"invalid_request" enums:"invalid_request,unauthorized,not_found,method_not_allowed,conversation_busy,request_too_large,rate_limited,tool_turn_limit,internal_error,model_unavailable,timeout,client_closed_request,program_not_found,document_not_found,no_documents,narrative_failed,no_prospects"`
+	Code string `json:"code" example:"invalid_request" enums:"invalid_request,unauthorized,forbidden,not_found,method_not_allowed,conversation_busy,request_too_large,rate_limited,tool_turn_limit,internal_error,model_unavailable,timeout,client_closed_request,program_not_found,document_not_found,no_documents,narrative_failed,no_prospects"`
 	// Error is a human-readable explanation. Its wording may change.
 	Error string `json:"error" example:"invalid input: message must not be empty"`
 	// RequestID identifies the request in the server logs; include it when
@@ -131,6 +151,50 @@ type OutreachRequest struct {
 	Emails *bool `json:"emails,omitempty" example:"true"`
 	// Format is "json" (default) or "docx" (the shortlist as a Word file).
 	Format string `json:"format,omitempty" example:"json" enums:"json,docx"`
+	// Async schedules the run in the background and returns 202 Accepted with
+	// a poll URL instead of waiting for model calls to finish.
+	Async bool `json:"async,omitempty" example:"false"`
+}
+
+// OutreachJobAcceptedDTO is returned with 202 Accepted for async outreach runs.
+type OutreachJobAcceptedDTO struct {
+	JobID   string `json:"job_id" example:"3f9c9b1e-2f0a-4a3e-9b1a-6e4b6f0c1a2b"`
+	Status  string `json:"status" example:"pending" enums:"pending,running,completed,failed"`
+	PollURL string `json:"poll_url" example:"/api/v1/outreach/jobs/3f9c9b1e-2f0a-4a3e-9b1a-6e4b6f0c1a2b"`
+}
+
+// OutreachJobStatusDTO is returned by GET /api/v1/outreach/jobs/{id}.
+type OutreachJobStatusDTO struct {
+	JobID  string            `json:"job_id"`
+	Status string            `json:"status" enums:"pending,running,completed,failed"`
+	Error  string            `json:"error,omitempty"`
+	Result *OutreachResponse `json:"result,omitempty"`
+}
+
+// CSRCompanyReviewDTO represents one company awaiting human review.
+type CSRCompanyReviewDTO struct {
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	Source       string `json:"source"`
+	Domain       string `json:"domain,omitempty"`
+	DomainStatus string `json:"domain_status,omitempty"`
+	Status       string `json:"status"`
+	ReviewNote   string `json:"review_note,omitempty"`
+	Hosts        int    `json:"hosts"`
+	Signals      int    `json:"signals"`
+}
+
+// CSRStatusUpdateRequest is the payload for PATCH /api/v1/csr/companies/{id}/status.
+type CSRStatusUpdateRequest struct {
+	Status string `json:"status" enums:"new,verified,excluded" example:"verified"`
+}
+
+// CSRCompanyStatusDTO is returned after updating a company's review status.
+type CSRCompanyStatusDTO struct {
+	ID             int64  `json:"id"`
+	Name           string `json:"name"`
+	PreviousStatus string `json:"previous_status"`
+	Status         string `json:"status"`
 }
 
 // OutreachEvidenceDTO is an excerpt an email's claims rest on.

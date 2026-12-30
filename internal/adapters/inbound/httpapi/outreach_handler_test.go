@@ -376,3 +376,60 @@ func TestOutreach_NoProspectsExplainsTheCriteria(t *testing.T) {
 		t.Errorf("the reason must reach the caller: %q", body.Error)
 	}
 }
+
+func TestOutreach_AsyncJobSubmitAndPoll(t *testing.T) {
+	var jobs *prospecting.JobManager
+	s := newTestServer(t, replyWith("unused"), func(cfg *httpapi.RouterConfig) {
+		log := slog.New(slog.NewTextHandler(io.Discard, nil))
+		svc, err := prospecting.NewService(
+			outreachSource{candidates: []outreach.Candidate{outreachCandidate()}},
+			&outreachModel{output: outreachAnswer},
+			[]outbound.DraftRenderer{reportdocx.New()},
+			prospecting.DefaultConfig(),
+			log,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs = prospecting.NewJobManager(svc)
+		t.Cleanup(jobs.Close)
+		cfg.Outreach = httpapi.NewOutreachHandler(svc, log).WithJobs(jobs)
+	})
+
+	rec := s.outreach(`{"program":{"name":"Beasiswa","focus_areas":["pendidikan"]},"emails":false,"async":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var accepted httpapi.OutreachJobAcceptedDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &accepted); err != nil {
+		t.Fatal(err)
+	}
+	if accepted.JobID == "" || !strings.HasPrefix(accepted.PollURL, "/api/v1/outreach/jobs/") {
+		t.Fatalf("unexpected accepted DTO: %+v", accepted)
+	}
+
+	// Other key cannot read this job.
+	expectError(t, s.do(http.MethodGet, accepted.PollURL, otherTestKey, ""), http.StatusNotFound, "not_found")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		poll := s.do(http.MethodGet, accepted.PollURL, testKey, "")
+		if poll.Code != http.StatusOK {
+			t.Fatalf("poll status %d: %s", poll.Code, poll.Body.String())
+		}
+		var status httpapi.OutreachJobStatusDTO
+		if err := json.Unmarshal(poll.Body.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.Status == "completed" {
+			if status.Result == nil || len(status.Result.Entries) != 1 {
+				t.Fatalf("unexpected job result: %+v", status)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out polling async outreach job")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

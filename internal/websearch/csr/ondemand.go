@@ -102,23 +102,33 @@ func (o *OnDemand) LookUp(ctx context.Context, name string) (LookupResult, error
 		if err != nil {
 			return result, err
 		}
-		budget, cancel := context.WithTimeout(ctx, o.opts.Budget)
-		start := time.Now()
-		_, crawlErr := o.crawler.CrawlCompany(budget, company)
-		cancel()
-		switch {
-		case crawlErr == nil:
-			result.Complete = true
-		case ctx.Err() != nil:
-			return result, ctx.Err() // the caller gave up
-		case budget.Err() != nil:
-			o.log.InfoContext(ctx, "csr on-demand lookup ran out of time; the scheduled crawl finishes it",
-				"company_id", id, "budget", o.opts.Budget.String())
-		default:
-			o.log.WarnContext(ctx, "csr on-demand lookup failed", "company_id", id, "error", crawlErr)
+		// Defer crawling if the scheduled crawler currently holds the DB crawl
+		// lock so SQLite never experiences concurrent multi-process writes.
+		if locked, lockErr := o.store.IsLocked(ctx, "crawl"); lockErr != nil {
+			return result, lockErr
+		} else if locked {
+			o.log.InfoContext(ctx, "csr on-demand lookup deferred: scheduled crawl is running", "company_id", id)
+		} else {
+			budget, cancel := context.WithTimeout(ctx, o.opts.Budget)
+			start := time.Now()
+			_, crawlErr := o.crawler.CrawlCompany(budget, company)
+			cancel()
+			switch {
+			case crawlErr == nil:
+				result.Complete = true
+			case errors.Is(crawlErr, ErrLocked):
+				o.log.InfoContext(ctx, "csr on-demand lookup skipped: company is already being crawled", "company_id", id)
+			case ctx.Err() != nil:
+				return result, ctx.Err() // the caller gave up
+			case budget.Err() != nil:
+				o.log.InfoContext(ctx, "csr on-demand lookup ran out of time; the scheduled crawl finishes it",
+					"company_id", id, "budget", o.opts.Budget.String())
+			default:
+				o.log.WarnContext(ctx, "csr on-demand lookup failed", "company_id", id, "error", crawlErr)
+			}
+			o.log.InfoContext(ctx, "csr on-demand lookup", "company_id", id, "complete", result.Complete,
+				"duration_ms", time.Since(start).Milliseconds())
 		}
-		o.log.InfoContext(ctx, "csr on-demand lookup", "company_id", id, "complete", result.Complete,
-			"duration_ms", time.Since(start).Milliseconds())
 	}
 
 	// Read back with a fresh context: the lookup's may have expired.

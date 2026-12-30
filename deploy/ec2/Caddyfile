@@ -3,5 +3,16 @@
 # to this server's Elastic IP, and ports 80 and 443 must be open.
 {$HARNESS_DOMAIN} {
 	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+	}
+	log {
+		format json
+	}
 	reverse_proxy harness:8080
 }

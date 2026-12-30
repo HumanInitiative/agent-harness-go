@@ -104,6 +104,146 @@ const docTemplate = `{
                 }
             }
         },
+        "/api/v1/csr/companies/new": {
+            "get": {
+                "security": [
+                    {
+                        "ApiKeyAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "csr-review"
+                ],
+                "summary": "List CSR companies awaiting human review",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Maximum companies to return (1-100, default 20)",
+                        "name": "limit",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/httpapi.CSRCompanyReviewDTO"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "forbidden: missing csr:review scope",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "rate_limited",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "internal_error",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/csr/companies/{id}/status": {
+            "patch": {
+                "security": [
+                    {
+                        "ApiKeyAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "csr-review"
+                ],
+                "summary": "Update a CSR company's human review status",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Company ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "New status",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.CSRStatusUpdateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.CSRCompanyStatusDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "invalid_request",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "forbidden: missing csr:review scope",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "not_found",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "rate_limited",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "internal_error",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/api/v1/outreach": {
             "post": {
                 "security": [
@@ -141,6 +281,12 @@ const docTemplate = `{
                             "type": "file"
                         }
                     },
+                    "202": {
+                        "description": "async true",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.OutreachJobAcceptedDTO"
+                        }
+                    },
                     "400": {
                         "description": "invalid_request: malformed body, missing focus area, bad limit or format",
                         "schema": {
@@ -149,6 +295,12 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "unauthorized: missing or invalid X-API-Key",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "forbidden: missing outreach scope",
                         "schema": {
                             "$ref": "#/definitions/httpapi.ErrorResponse"
                         }
@@ -185,6 +337,64 @@ const docTemplate = `{
                     },
                     "504": {
                         "description": "timeout",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/outreach/jobs/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "ApiKeyAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                ],
+                "tags": [
+                    "outreach"
+                ],
+                "summary": "Poll an async outreach job",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Job ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Response format: json or docx",
+                        "name": "format",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "format docx when completed",
+                        "schema": {
+                            "type": "file"
+                        }
+                    },
+                    "401": {
+                        "description": "unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/httpapi.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "not_found",
                         "schema": {
                             "$ref": "#/definitions/httpapi.ErrorResponse"
                         }
@@ -454,6 +664,123 @@ const docTemplate = `{
         }
     },
     "definitions": {
+        "httpapi.AgentTraceDTO": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": [
+                        "single",
+                        "parallel"
+                    ],
+                    "example": "single"
+                },
+                "reason": {
+                    "type": "string"
+                },
+                "specialist": {
+                    "type": "string",
+                    "example": "reporting"
+                },
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/httpapi.AgentTraceStepDTO"
+                    }
+                }
+            }
+        },
+        "httpapi.AgentTraceStepDTO": {
+            "type": "object",
+            "properties": {
+                "duration_ms": {
+                    "type": "integer",
+                    "example": 420
+                },
+                "input_tokens": {
+                    "type": "integer",
+                    "example": 500
+                },
+                "output_tokens": {
+                    "type": "integer",
+                    "example": 120
+                },
+                "specialist": {
+                    "type": "string",
+                    "example": "reporting"
+                },
+                "task": {
+                    "type": "string"
+                },
+                "tool_calls": {
+                    "type": "integer",
+                    "example": 1
+                }
+            }
+        },
+        "httpapi.CSRCompanyReviewDTO": {
+            "type": "object",
+            "properties": {
+                "domain": {
+                    "type": "string"
+                },
+                "domain_status": {
+                    "type": "string"
+                },
+                "hosts": {
+                    "type": "integer"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "review_note": {
+                    "type": "string"
+                },
+                "signals": {
+                    "type": "integer"
+                },
+                "source": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                }
+            }
+        },
+        "httpapi.CSRCompanyStatusDTO": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "previous_status": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                }
+            }
+        },
+        "httpapi.CSRStatusUpdateRequest": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "new",
+                        "verified",
+                        "excluded"
+                    ],
+                    "example": "verified"
+                }
+            }
+        },
         "httpapi.ChatRequest": {
             "type": "object",
             "properties": {
@@ -472,6 +799,14 @@ const docTemplate = `{
         "httpapi.ChatResponse": {
             "type": "object",
             "properties": {
+                "agent_trace": {
+                    "description": "AgentTrace summarizes multi-agent routing when enabled.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/httpapi.AgentTraceDTO"
+                        }
+                    ]
+                },
                 "conversation_id": {
                     "description": "ConversationID identifies the conversation; send it back on the next\nrequest to continue.",
                     "type": "string",
@@ -500,6 +835,7 @@ const docTemplate = `{
                     "enum": [
                         "invalid_request",
                         "unauthorized",
+                        "forbidden",
                         "not_found",
                         "method_not_allowed",
                         "conversation_busy",
@@ -695,6 +1031,52 @@ const docTemplate = `{
                 }
             }
         },
+        "httpapi.OutreachJobAcceptedDTO": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "example": "3f9c9b1e-2f0a-4a3e-9b1a-6e4b6f0c1a2b"
+                },
+                "poll_url": {
+                    "type": "string",
+                    "example": "/api/v1/outreach/jobs/3f9c9b1e-2f0a-4a3e-9b1a-6e4b6f0c1a2b"
+                },
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "pending",
+                        "running",
+                        "completed",
+                        "failed"
+                    ],
+                    "example": "pending"
+                }
+            }
+        },
+        "httpapi.OutreachJobStatusDTO": {
+            "type": "object",
+            "properties": {
+                "error": {
+                    "type": "string"
+                },
+                "job_id": {
+                    "type": "string"
+                },
+                "result": {
+                    "$ref": "#/definitions/httpapi.OutreachResponse"
+                },
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "pending",
+                        "running",
+                        "completed",
+                        "failed"
+                    ]
+                }
+            }
+        },
         "httpapi.OutreachProgramDTO": {
             "type": "object",
             "properties": {
@@ -768,6 +1150,11 @@ const docTemplate = `{
         "httpapi.OutreachRequest": {
             "type": "object",
             "properties": {
+                "async": {
+                    "description": "Async schedules the run in the background and returns 202 Accepted with\na poll URL instead of waiting for model calls to finish.",
+                    "type": "boolean",
+                    "example": false
+                },
                 "emails": {
                     "description": "Emails asks for a draft email per company (the default). Set false\nfor the shortlist alone, which costs no model call.",
                     "type": "boolean",

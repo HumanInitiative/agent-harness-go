@@ -142,3 +142,20 @@ func TestNewRouter_RejectsInvalidConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestSecurityHeaders_NoStore_AndUnauthRateLimit(t *testing.T) {
+	srv := newTestServer(t, replyWith("hi"), func(c *httpapi.RouterConfig) {
+		c.UnauthRateLimitPerMinute = 1
+		c.UnauthRateLimitBurst = 1
+	})
+	rec := srv.do(http.MethodPost, "/api/v1/chat", "wrong-key", `{"message":"hi"}`)
+	expectError(t, rec, http.StatusUnauthorized, "unauthorized")
+	if rec.Header().Get("X-Frame-Options") != "DENY" ||
+		rec.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		rec.Header().Get("Referrer-Policy") != "no-referrer" ||
+		rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing security or no-store headers: %v", rec.Header())
+	}
+	rec2 := srv.do(http.MethodPost, "/api/v1/chat", "wrong-key", `{"message":"hi"}`)
+	expectError(t, rec2, http.StatusTooManyRequests, "rate_limited")
+}

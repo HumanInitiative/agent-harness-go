@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/firebase/genkit/go/plugins/googlegenai"
 
 	"github.com/HumanInitiative/agent-harness-go/internal/domain/conversation"
+	"github.com/HumanInitiative/agent-harness-go/internal/platform/budget"
 	"github.com/HumanInitiative/agent-harness-go/internal/ports/outbound"
 )
 
@@ -45,9 +47,17 @@ type Config struct {
 
 // Adapter implements outbound.ModelPort using Genkit.
 type Adapter struct {
-	g      *genkit.Genkit
-	model  string
-	logger *slog.Logger
+	g            *genkit.Genkit
+	model        string
+	extractModel string
+	logger       *slog.Logger
+}
+
+// WithExtractModel sets the model used by ExtractJSON. An empty value falls
+// back to the adapter's default model.
+func (a *Adapter) WithExtractModel(model string) *Adapter {
+	a.extractModel = model
+	return a
 }
 
 // New initializes Genkit with the Google AI (Gemini) plugin and returns a
@@ -86,18 +96,43 @@ func (a *Adapter) Generate(ctx context.Context, req outbound.GenerateRequest) (o
 	}
 
 	recorder := &toolCallRecorder{}
+	var toolCalls atomic.Int64
 	toolRefs := make([]ai.ToolRef, 0, len(req.Tools))
 	for _, handler := range req.Tools {
-		toolRefs = append(toolRefs, a.adaptTool(handler, recorder))
+		toolRefs = append(toolRefs, a.adaptTool(handler, recorder, req.MaxToolCalls, &toolCalls))
 	}
 
+	modelName := a.model
+	if req.Model != "" {
+		modelName = req.Model
+	}
+	usageAcc := &usageAccumulator{}
 	opts := []ai.GenerateOption{
-		ai.WithModelName(a.model),
+		ai.WithModelName(modelName),
 		ai.WithMessages(toGenkitMessages(req.Messages)...),
 		ai.WithMaxTurns(req.MaxTurns),
+		ai.WithUse(ai.MiddlewareFunc(func(context.Context) (*ai.Hooks, error) {
+			return &ai.Hooks{
+				WrapModel: func(mctx context.Context, params *ai.ModelParams, next ai.ModelNext) (*ai.ModelResponse, error) {
+					b := budget.FromContext(mctx)
+					if err := b.ConsumeModelCall(); err != nil {
+						return nil, err
+					}
+					resp, err := next(mctx, params)
+					if resp != nil && resp.Usage != nil {
+						usageAcc.add(resp.Usage.InputTokens, resp.Usage.OutputTokens)
+						b.AddUsage(resp.Usage.InputTokens, resp.Usage.OutputTokens)
+					}
+					return resp, err
+				},
+			}, nil
+		})),
 	}
 	if req.SystemPrompt != "" {
-		opts = append(opts, ai.WithSystem(req.SystemPrompt))
+		opts = append(opts, ai.WithSystemParts(ai.NewTextPart(req.SystemPrompt)))
+	}
+	if req.OutputSchema != nil {
+		opts = append(opts, ai.WithOutputSchema(req.OutputSchema))
 	}
 	if len(toolRefs) > 0 {
 		opts = append(opts, ai.WithTools(toolRefs...))
@@ -111,9 +146,7 @@ func (a *Adapter) Generate(ctx context.Context, req outbound.GenerateRequest) (o
 	out := outbound.GenerateResponse{
 		Output:    resp.Text(),
 		ToolCalls: recorder.records(),
-	}
-	if resp.Usage != nil {
-		out.Usage = outbound.Usage{InputTokens: resp.Usage.InputTokens, OutputTokens: resp.Usage.OutputTokens}
+		Usage:     usageAcc.total(),
 	}
 	return out, nil
 }
@@ -138,7 +171,7 @@ func classifyError(ctx context.Context, err error) error {
 }
 
 // toGenkitMessages maps conversation messages to Genkit messages, in order.
-// The system prompt is passed separately via ai.WithSystem.
+// The system prompt is passed separately via ai.WithSystemParts.
 func toGenkitMessages(messages []conversation.Message) []*ai.Message {
 	out := make([]*ai.Message, 0, len(messages))
 	for _, m := range messages {
@@ -146,7 +179,11 @@ func toGenkitMessages(messages []conversation.Message) []*ai.Message {
 		case conversation.RoleUser:
 			out = append(out, ai.NewUserTextMessage(m.Content))
 		case conversation.RoleAssistant:
-			out = append(out, ai.NewModelTextMessage(m.Content))
+			content := m.Content
+			if m.ToolSummary != "" {
+				content += "\n[Ringkasan tool sebelumnya: " + m.ToolSummary + "]"
+			}
+			out = append(out, ai.NewModelTextMessage(content))
 		}
 	}
 	return out
@@ -163,7 +200,7 @@ func toGenkitMessages(messages []conversation.Message) []*ai.Message {
 //   - A panicking tool cannot crash the process. Genkit runs tool calls on
 //     their own goroutines, out of reach of the HTTP layer's panic
 //     recovery, so the panic is recovered here and reported as a failure.
-func (a *Adapter) adaptTool(handler outbound.ToolHandler, recorder *toolCallRecorder) ai.ToolRef {
+func (a *Adapter) adaptTool(handler outbound.ToolHandler, recorder *toolCallRecorder, maxCalls int, callCount *atomic.Int64) ai.ToolRef {
 	name := handler.Name()
 	// The input type must be `any`: Genkit rejects (panics on) any other
 	// type parameter when a custom schema is supplied via WithInputSchema.
@@ -171,6 +208,25 @@ func (a *Adapter) adaptTool(handler outbound.ToolHandler, recorder *toolCallReco
 		args, err := json.Marshal(input)
 		if err != nil {
 			args = []byte("{}")
+		}
+
+		if maxCalls > 0 && callCount.Add(1) > int64(maxCalls) {
+			a.logger.WarnContext(toolCtx, "tool call refused: per-call limit exceeded", "tool", name, "max_tool_calls", maxCalls)
+			recorder.add(outbound.ToolCallRecord{
+				Name:      name,
+				Arguments: args,
+				Error:     outbound.ErrToolCallLimit.Error(),
+			})
+			return toolErrorResult(errors.New("tool call budget exceeded; answer now using the information already gathered")), nil
+		}
+		if err := budget.FromContext(toolCtx).ConsumeToolCall(); err != nil {
+			a.logger.WarnContext(toolCtx, "tool call refused: request budget exceeded", "tool", name, "error", err)
+			recorder.add(outbound.ToolCallRecord{
+				Name:      name,
+				Arguments: args,
+				Error:     outbound.ErrToolCallLimit.Error(),
+			})
+			return toolErrorResult(errors.New("tool call budget exceeded; answer now using the information already gathered")), nil
 		}
 
 		start := time.Now()
@@ -220,7 +276,7 @@ type toolPanic struct {
 	stack []byte
 }
 
-func (p *toolPanic) Error() string { return fmt.Sprintf("tool panicked: %v", p.value) }
+func (p *toolPanic) Error() string { return "tool failed due to an internal error" }
 
 // runTool executes handler, converting a panic into a *toolPanic error.
 func runTool(ctx context.Context, handler outbound.ToolHandler, args json.RawMessage) (result string, err error) {
@@ -267,4 +323,22 @@ func (r *toolCallRecorder) records() []outbound.ToolCallRecord {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]outbound.ToolCallRecord(nil), r.entries...)
+}
+
+type usageAccumulator struct {
+	mu    sync.Mutex
+	usage outbound.Usage
+}
+
+func (u *usageAccumulator) add(input, output int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.usage.InputTokens += input
+	u.usage.OutputTokens += output
+}
+
+func (u *usageAccumulator) total() outbound.Usage {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.usage
 }

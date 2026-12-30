@@ -41,31 +41,47 @@ func lockTS(t time.Time) string {
 // taken over. Acquiring is a single statement, so two processes racing for
 // the lock cannot both win.
 func (s *Store) AcquireLock(ctx context.Context, name, holder string, ttl time.Duration) error {
-	now := s.now()
-	res, err := s.db.ExecContext(ctx, `INSERT INTO locks (name, holder, acquired_at, expires_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, acquired_at = excluded.acquired_at,
-			expires_at = excluded.expires_at
-		WHERE locks.expires_at <= ?`,
-		name, holder, lockTS(now), lockTS(now.Add(ttl)), lockTS(now))
-	if err != nil {
-		return fmt.Errorf("csr: acquire lock %q: %w", name, err)
+	for range 3 {
+		now := s.now()
+		res, err := s.db.ExecContext(ctx, `INSERT INTO locks (name, holder, acquired_at, expires_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, acquired_at = excluded.acquired_at,
+				expires_at = excluded.expires_at
+			WHERE locks.expires_at <= ?`,
+			name, holder, lockTS(now), lockTS(now.Add(ttl)), lockTS(now))
+		if err != nil {
+			return fmt.Errorf("csr: acquire lock %q: %w", name, err)
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return nil
+		}
+		held := &LockHeldError{Name: name}
+		var acquired, expires string
+		err = s.db.QueryRowContext(ctx, `SELECT holder, acquired_at, expires_at FROM locks WHERE name = ?`, name).
+			Scan(&held.Holder, &acquired, &expires)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue // released in between; retry bounded times
+		}
+		if err != nil {
+			return err
+		}
+		held.AcquiredAt = parseTS(sql.NullString{String: acquired, Valid: true})
+		held.ExpiresAt = parseTS(sql.NullString{String: expires, Valid: true})
+		return held
 	}
-	if n, _ := res.RowsAffected(); n == 1 {
-		return nil
-	}
-	held := &LockHeldError{Name: name}
-	var acquired, expires string
-	err = s.db.QueryRowContext(ctx, `SELECT holder, acquired_at, expires_at FROM locks WHERE name = ?`, name).
-		Scan(&held.Holder, &acquired, &expires)
+	return ErrLocked
+}
+
+// IsLocked reports whether the named lock currently has an unexpired holder.
+func (s *Store) IsLocked(ctx context.Context, name string) (bool, error) {
+	var expires string
+	err := s.db.QueryRowContext(ctx, `SELECT expires_at FROM locks WHERE name = ?`, name).Scan(&expires)
 	if errors.Is(err, sql.ErrNoRows) {
-		return s.AcquireLock(ctx, name, holder, ttl) // released in between
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, fmt.Errorf("csr: check lock %q: %w", name, err)
 	}
-	held.AcquiredAt = parseTS(sql.NullString{String: acquired, Valid: true})
-	held.ExpiresAt = parseTS(sql.NullString{String: expires, Valid: true})
-	return held
+	return expires > lockTS(s.now()), nil
 }
 
 // RenewLock extends a lock holder still holds; ErrLockLost when it does

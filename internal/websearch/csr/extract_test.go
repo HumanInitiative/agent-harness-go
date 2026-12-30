@@ -157,6 +157,10 @@ func TestExtract_RefusesPersonalOrThirdPartyChannels(t *testing.T) {
 		"tjsl@contohenergi.co.id":                 true,
 		"csr@yayasan-contohenergi.org":            true, // brand-carrying foundation domain
 		"https://contohenergi.co.id/proposal-csr": true,
+		"Admin <tjsl@contohenergi.co.id>":         false, // display-name spoofing
+		"contohenergi@gmail.com":                  false, // free-mail
+		"https://forms.gle/contohenergi":          false, // third-party form/shortener
+		"https://u:p@contohenergi.co.id/csr":      false, // embedded URL credentials
 		"budi.santoso@gmail.com":                  false,
 		"https://instagram.com/contohenergi":      false,
 		"https://forms.example.com/proposal":      false,

@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"fmt"
 	"log/slog"
+	"net/url"
 	"time"
 
 	"github.com/HumanInitiative/agent-harness-go/internal/adapters/outbound/reportapi"
@@ -52,7 +53,11 @@ func NewReportStack(cfg config.ReportConfig, model outbound.ModelPort, log *slog
 		if err != nil {
 			return nil, fmt.Errorf("bootstrap: report API: %w", err)
 		}
-		data, docs, catalog, source = client, client, client, "donation data API "+cfg.APIURL
+		redacted := cfg.APIURL
+		if parsed, parseErr := url.Parse(cfg.APIURL); parseErr == nil {
+			redacted = parsed.Redacted()
+		}
+		data, docs, catalog, source = client, client, client, "donation data API "+redacted
 	} else {
 		dir, err := reportdocs.NewDir(cfg.DocsDir, pdfExtractor, log)
 		if err != nil {

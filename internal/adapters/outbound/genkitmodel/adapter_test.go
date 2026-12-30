@@ -18,6 +18,7 @@ import (
 	"github.com/firebase/genkit/go/genkit"
 
 	"github.com/HumanInitiative/agent-harness-go/internal/domain/conversation"
+	"github.com/HumanInitiative/agent-harness-go/internal/platform/budget"
 	"github.com/HumanInitiative/agent-harness-go/internal/ports/outbound"
 )
 
@@ -178,12 +179,12 @@ func TestGenerate_ToolPanicIsRecoveredWithoutLeakingStack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a panicking tool must not fail the turn, got %v", err)
 	}
-	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Error != "tool panicked: something broke" {
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Error != "tool failed due to an internal error" {
 		t.Fatalf("unexpected tool call records: %+v", resp.ToolCalls)
 	}
 	out, _ := toolOutput(model.lastRequest())
-	if strings.Contains(out, "goroutine") || strings.Contains(out, ".go:") {
-		t.Fatalf("stack trace leaked to the model: %q", out)
+	if strings.Contains(out, "something broke") || strings.Contains(out, "goroutine") || strings.Contains(out, ".go:") {
+		t.Fatalf("panic detail or stack trace leaked to the model: %q", out)
 	}
 }
 
@@ -388,5 +389,134 @@ func TestGenerate_ReportsTokenUsage(t *testing.T) {
 func TestUsageAdd(t *testing.T) {
 	if got := (outbound.Usage{InputTokens: 1, OutputTokens: 2}).Add(outbound.Usage{InputTokens: 10, OutputTokens: 20}); got != (outbound.Usage{InputTokens: 11, OutputTokens: 22}) {
 		t.Errorf("Add = %+v", got)
+	}
+}
+
+func TestGenerate_AccumulatesUsageAcrossToolTurns(t *testing.T) {
+	adapter, _ := newTestAdapter(t, func(req *ai.ModelRequest) (*ai.ModelResponse, error) {
+		if _, ok := toolOutput(req); ok {
+			resp := textResponse("done")
+			resp.Usage = &ai.GenerationUsage{InputTokens: 80, OutputTokens: 20}
+			return resp, nil
+		}
+		resp := toolRequest("calc", map[string]any{"x": 1})
+		resp.Usage = &ai.GenerationUsage{InputTokens: 50, OutputTokens: 10}
+		return resp, nil
+	})
+	tool := stubTool{name: "calc", execute: func(json.RawMessage) (string, error) { return "2", nil }}
+	b := budget.New(budget.Limits{MaxToolCalls: 5, MaxModelCalls: 5})
+	ctx := budget.WithBudget(context.Background(), b)
+
+	got, err := adapter.Generate(ctx, outbound.GenerateRequest{
+		Messages: userMessage("hi"),
+		Tools:    []outbound.ToolHandler{tool},
+		MaxTurns: 3,
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if got.Usage != (outbound.Usage{InputTokens: 130, OutputTokens: 30}) {
+		t.Fatalf("Usage = %+v, want {130 30}", got.Usage)
+	}
+	sum := b.Snapshot()
+	if sum.InputTokens != 130 || sum.OutputTokens != 30 || sum.ModelCalls != 2 || sum.ToolCalls != 1 {
+		t.Fatalf("budget summary = %+v", sum)
+	}
+}
+
+func TestGenerate_EnforcesMaxToolCalls(t *testing.T) {
+	calls := 0
+	adapter, model := newTestAdapter(t, func(req *ai.ModelRequest) (*ai.ModelResponse, error) {
+		calls++
+		if calls <= 2 {
+			return toolRequest("calc", map[string]any{"n": calls}), nil
+		}
+		return textResponse("ok"), nil
+	})
+	var executed int
+	tool := stubTool{name: "calc", execute: func(json.RawMessage) (string, error) {
+		executed++
+		return "ok", nil
+	}}
+	resp, err := adapter.Generate(context.Background(), outbound.GenerateRequest{
+		Messages:     userMessage("hi"),
+		Tools:        []outbound.ToolHandler{tool},
+		MaxTurns:     5,
+		MaxToolCalls: 1,
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if executed != 1 {
+		t.Fatalf("executed = %d, want 1", executed)
+	}
+	if len(resp.ToolCalls) != 2 || resp.ToolCalls[1].Error != outbound.ErrToolCallLimit.Error() {
+		t.Fatalf("unexpected tool calls: %+v", resp.ToolCalls)
+	}
+	if out, _ := toolOutput(model.lastRequest()); !strings.Contains(out, "budget exceeded") {
+		t.Fatalf("expected budget message to model, got %q", out)
+	}
+}
+
+func TestGenerate_ModelOverrideAndOutputSchema(t *testing.T) {
+	const altModel = "test/router"
+	g := genkit.Init(context.Background())
+	var hitAlt bool
+	var gotSchema map[string]any
+	genkit.DefineModel(g, altModel,
+		&ai.ModelOptions{Supports: &ai.ModelSupports{Tools: true, Multiturn: true, SystemRole: true, Constrained: ai.ConstrainedSupportAll}},
+		func(_ context.Context, req *ai.ModelRequest, _ ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+			hitAlt = true
+			if req.Output != nil {
+				gotSchema = req.Output.Schema
+			}
+			return textResponse(`{"mode":"single"}`), nil
+		})
+	adapter := newAdapter(g, fakeModelName, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	schema := map[string]any{"type": "object", "properties": map[string]any{"mode": map[string]any{"type": "string"}}}
+
+	resp, err := adapter.Generate(context.Background(), outbound.GenerateRequest{
+		Model:        altModel,
+		SystemPrompt: "route {{verbatim}}",
+		Messages:     userMessage("hello"),
+		OutputSchema: schema,
+		MaxTurns:     1,
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if !hitAlt || gotSchema == nil || resp.Output != `{"mode":"single"}` {
+		t.Fatalf("hitAlt=%v gotSchema=%v out=%q", hitAlt, gotSchema, resp.Output)
+	}
+}
+
+func TestExtractJSON_UsesExtractModelAndTracksBudget(t *testing.T) {
+	const extractModel = "test/extractor"
+	g := genkit.Init(context.Background())
+	var usedExtract bool
+	genkit.DefineModel(g, extractModel,
+		&ai.ModelOptions{Supports: &ai.ModelSupports{Multiturn: true, SystemRole: true, Constrained: ai.ConstrainedSupportAll}},
+		func(_ context.Context, _ *ai.ModelRequest, _ ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+			usedExtract = true
+			resp := textResponse(`{"ok":true}`)
+			resp.Usage = &ai.GenerationUsage{InputTokens: 40, OutputTokens: 10}
+			return resp, nil
+		})
+	adapter := newAdapter(g, fakeModelName, slog.New(slog.NewTextHandler(io.Discard, nil))).WithExtractModel(extractModel)
+	b := budget.New(budget.Limits{MaxModelCalls: 1})
+	ctx := budget.WithBudget(context.Background(), b)
+
+	if _, err := adapter.ExtractJSON(ctx, "extract", "data", `{"type":"object"}`); err != nil {
+		t.Fatalf("ExtractJSON: %v", err)
+	}
+	if !usedExtract {
+		t.Fatal("expected extractModel to be called")
+	}
+	sum := b.Snapshot()
+	if sum.ModelCalls != 1 || sum.InputTokens != 40 || sum.OutputTokens != 10 {
+		t.Fatalf("budget summary = %+v", sum)
+	}
+	if _, err := adapter.ExtractJSON(ctx, "extract", "data", `{"type":"object"}`); !errors.Is(err, budget.ErrModelCallBudget) {
+		t.Fatalf("expected ErrModelCallBudget on second call, got %v", err)
 	}
 }

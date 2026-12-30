@@ -83,13 +83,16 @@ func TestVerifyEmail_Problems(t *testing.T) {
 		mutate func(*outreach.Email)
 		want   string
 	}{
-		"empty subject":    {func(e *outreach.Email) { e.Subject = "" }, "subject"},
-		"empty body":       {func(e *outreach.Email) { e.Body = " " }, "body is empty"},
-		"too long":         {func(e *outreach.Email) { e.Body = strings.Repeat("kata ", 700) }, "longer than"},
-		"no citation":      {func(e *outreach.Email) { e.Cited = nil }, "no evidence is cited"},
-		"foreign evidence": {func(e *outreach.Email) { e.Cited = []int64{11, 999} }, "evidence 999"},
-		"invented email":   {func(e *outreach.Email) { e.Body += " Hubungi direktur@contohenergi.co.id." }, "direktur@contohenergi.co.id"},
-		"invented link":    {func(e *outreach.Email) { e.Body += " Lihat https://contohenergi.co.id/rahasia." }, "https://contohenergi.co.id/rahasia"},
+		"empty subject":          {func(e *outreach.Email) { e.Subject = "" }, "subject"},
+		"empty body":             {func(e *outreach.Email) { e.Body = " " }, "body is empty"},
+		"too long":               {func(e *outreach.Email) { e.Body = strings.Repeat("kata ", 700) }, "longer than"},
+		"no citation":            {func(e *outreach.Email) { e.Cited = nil }, "no evidence is cited"},
+		"foreign evidence":       {func(e *outreach.Email) { e.Cited = []int64{11, 999} }, "evidence 999"},
+		"invented email":         {func(e *outreach.Email) { e.Body += " Hubungi direktur@contohenergi.co.id." }, "direktur@contohenergi.co.id"},
+		"invented link":          {func(e *outreach.Email) { e.Body += " Lihat https://contohenergi.co.id/rahasia." }, "https://contohenergi.co.id/rahasia"},
+		"substring email attack": {func(e *outreach.Email) { e.Body += " Kirim ke sr@contohenergi.co." }, "sr@contohenergi.co"},
+		"substring url attack":   {func(e *outreach.Email) { e.Body += " Lihat https://contohenergi.co." }, "https://contohenergi.co"},
+		"invented bare www":      {func(e *outreach.Email) { e.Body += " Kunjungi www.evil.com." }, "www.evil.com"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

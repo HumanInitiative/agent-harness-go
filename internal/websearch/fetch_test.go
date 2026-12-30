@@ -459,6 +459,63 @@ func TestPDFToText_RunsBinary(t *testing.T) {
 	}
 }
 
+func TestPDFToText_DoesNotLeakProcessSecrets(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "top-secret-gemini-value")
+	dir := t.TempDir()
+	script := filepath.Join(dir, "pdftotext")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nenv\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := NewPDFToTextAt(script, 5*time.Second, 1<<16).ExtractText(context.Background(), filepath.Join(dir, "report.pdf"))
+	if err != nil {
+		t.Fatalf("ExtractText: %v", err)
+	}
+	if strings.Contains(got, "top-secret-gemini-value") || strings.Contains(got, "GEMINI_API_KEY") {
+		t.Fatalf("pdftotext inherited secrets: %s", got)
+	}
+}
+
+func TestBoundedCache_EnforcesByteLimit(t *testing.T) {
+	c := NewBoundedCache("test", time.Minute, 100, 100, func(s string) int64 { return int64(len(s)) }, nil, nil)
+	c.Set("too-big", strings.Repeat("x", 30)) // > 100/4, skipped
+	if _, ok := c.Get("too-big"); ok {
+		t.Fatal("oversized item must not be cached")
+	}
+	for i := 0; i < 6; i++ {
+		c.Set(fmt.Sprintf("k%d", i), strings.Repeat("a", 25))
+	}
+	// Only the newest 4 items fit (4 * 25 = 100 bytes).
+	if _, ok := c.Get("k0"); ok {
+		t.Fatal("oldest item should have been evicted by byte limit")
+	}
+	if _, ok := c.Get("k5"); !ok {
+		t.Fatal("newest item should remain cached")
+	}
+}
+
+func TestFetch_RedirectChecksRobots(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/robots.txt":
+			_, _ = io.WriteString(w, "User-agent: *\nDisallow: /secret\n")
+		case "/start":
+			http.Redirect(w, r, "/secret/doc", http.StatusFound)
+		default:
+			_, _ = io.WriteString(w, "forbidden content")
+		}
+	}))
+	defer srv.Close()
+
+	strict, _ := testFetcher(t, srv)
+	if _, err := strict.Fetch(context.Background(), srv.URL+"/start"); !errors.Is(err, ErrNotAllowedByRobots) {
+		t.Fatalf("redirect to disallowed path must be rejected, got %v", err)
+	}
+	shared := strict.WithRespectRobots(false)
+	if page, err := shared.Fetch(context.Background(), srv.URL+"/start"); err != nil || !strings.Contains(page.Content, "forbidden") {
+		t.Fatalf("shared fetcher with RespectRobots=false should proceed, got %+v, %v", page, err)
+	}
+}
+
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	if d := parseRetryAfter("120", now); d != 2*time.Minute {

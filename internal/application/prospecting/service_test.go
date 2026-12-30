@@ -345,6 +345,9 @@ func TestRun_WhatTheModelIsGiven(t *testing.T) {
 	if strings.Count(prompt, `"""`) != 12 {
 		t.Errorf("an excerpt closed its own data block: %d triple quotes", strings.Count(prompt, `"""`))
 	}
+	if strings.Count(prompt, "</evidence_data>") != 1 {
+		t.Errorf("evidence wrapper must appear exactly once:\n%s", prompt)
+	}
 	if strings.Contains(prompt, long) {
 		t.Error("long excerpts must be cut")
 	}

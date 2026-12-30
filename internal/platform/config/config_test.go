@@ -379,3 +379,63 @@ func TestLoad_OutreachProgramsFile(t *testing.T) {
 		t.Errorf("a catalog file without the feature on must fail, got %v", err)
 	}
 }
+
+func TestLoadFrom_SecurityAndMultiAgentHardening(t *testing.T) {
+	vars := requiredOnly()
+	vars["API_KEY_SCOPES"] = "0123456789ab=chat|reports, a1b2c3d4e5f6=csr:review"
+	vars["TRUSTED_PROXY_CIDRS"] = "10.0.0.0/8, 172.16.0.0/12"
+	vars["GENKIT_ROUTER_MODEL"] = "googleai/gemini-flash-lite"
+	vars["GENKIT_EXTRACTOR_MODEL"] = "googleai/gemini-flash-extract"
+	vars["MAX_TOOL_CALLS_PER_TURN"] = "6"
+	vars["MAX_TOTAL_TOOL_CALLS"] = "15"
+	vars["UNAUTH_RATE_LIMIT_PER_MINUTE"] = "30"
+	vars["UNAUTH_RATE_LIMIT_BURST"] = "5"
+	vars["MULTI_AGENT_ENABLED"] = "false"
+
+	cfg, err := config.LoadFrom(env(vars))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if len(cfg.APIKeyScopes["0123456789ab"]) != 2 || cfg.APIKeyScopes["a1b2c3d4e5f6"][0] != "csr:review" {
+		t.Errorf("APIKeyScopes = %+v", cfg.APIKeyScopes)
+	}
+	if len(cfg.TrustedProxyCIDRs) != 2 || cfg.MultiAgentEnabled || cfg.MaxToolCallsPerTurn != 6 || cfg.MaxTotalToolCalls != 15 {
+		t.Errorf("unexpected hardening config: %+v", cfg)
+	}
+	if cfg.GenkitRouterModel != "googleai/gemini-flash-lite" || cfg.GenkitExtractorModel != "googleai/gemini-flash-extract" {
+		t.Errorf("unexpected model overrides: router=%q extractor=%q", cfg.GenkitRouterModel, cfg.GenkitExtractorModel)
+	}
+
+	// Reject duplicate keys, GENKIT_ENV=dev without override, bad scopes, and bad CIDRs.
+	badCases := map[string]map[string]string{
+		"duplicate key":        merge(requiredOnly(), "API_KEYS", validKey+","+validKey),
+		"genkit dev blocked":   merge(requiredOnly(), "GENKIT_ENV", "dev"),
+		"bad scope key":        merge(requiredOnly(), "API_KEY_SCOPES", "nothex=chat"),
+		"unknown scope":        merge(requiredOnly(), "API_KEY_SCOPES", "0123456789ab=admin"),
+		"invalid proxy CIDR":   merge(requiredOnly(), "TRUSTED_PROXY_CIDRS", "not-a-cidr"),
+		"missing scope equals": merge(requiredOnly(), "API_KEY_SCOPES", "0123456789ab"),
+	}
+	for name, bad := range badCases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := config.LoadFrom(env(bad)); err == nil {
+				t.Fatalf("%s: expected error", name)
+			}
+		})
+	}
+
+	// GENKIT_ENV=dev is permitted only with explicit ALLOW_GENKIT_DEV=true.
+	allowedDev := merge(merge(requiredOnly(), "GENKIT_ENV", "dev"), "ALLOW_GENKIT_DEV", "true")
+	if _, err := config.LoadFrom(env(allowedDev)); err != nil {
+		t.Fatalf("explicit ALLOW_GENKIT_DEV=true failed: %v", err)
+	}
+
+	// Redact credentials embedded in REPORT_API_URL in logs.
+	redactedCfg, err := config.LoadFrom(env(merge(merge(requiredOnly(), "REPORT_TOOLS_ENABLED", "true"),
+		"REPORT_API_URL", "https://user:supersecret@donations.example.org")))
+	if err != nil {
+		t.Fatalf("LoadFrom with report URL userinfo: %v", err)
+	}
+	if strings.Contains(redactedCfg.LogValue().String(), "supersecret") {
+		t.Fatalf("REPORT_API_URL password leaked into log value: %s", redactedCfg.LogValue().String())
+	}
+}

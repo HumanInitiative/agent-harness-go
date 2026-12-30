@@ -1,5 +1,85 @@
 basePath: /
 definitions:
+  httpapi.AgentTraceDTO:
+    properties:
+      mode:
+        enum:
+        - single
+        - parallel
+        example: single
+        type: string
+      reason:
+        type: string
+      specialist:
+        example: reporting
+        type: string
+      steps:
+        items:
+          $ref: '#/definitions/httpapi.AgentTraceStepDTO'
+        type: array
+    type: object
+  httpapi.AgentTraceStepDTO:
+    properties:
+      duration_ms:
+        example: 420
+        type: integer
+      input_tokens:
+        example: 500
+        type: integer
+      output_tokens:
+        example: 120
+        type: integer
+      specialist:
+        example: reporting
+        type: string
+      task:
+        type: string
+      tool_calls:
+        example: 1
+        type: integer
+    type: object
+  httpapi.CSRCompanyReviewDTO:
+    properties:
+      domain:
+        type: string
+      domain_status:
+        type: string
+      hosts:
+        type: integer
+      id:
+        type: integer
+      name:
+        type: string
+      review_note:
+        type: string
+      signals:
+        type: integer
+      source:
+        type: string
+      status:
+        type: string
+    type: object
+  httpapi.CSRCompanyStatusDTO:
+    properties:
+      id:
+        type: integer
+      name:
+        type: string
+      previous_status:
+        type: string
+      status:
+        type: string
+    type: object
+  httpapi.CSRStatusUpdateRequest:
+    properties:
+      status:
+        enum:
+        - new
+        - verified
+        - excluded
+        example: verified
+        type: string
+    type: object
   httpapi.ChatRequest:
     properties:
       conversation_id:
@@ -18,6 +98,10 @@ definitions:
     type: object
   httpapi.ChatResponse:
     properties:
+      agent_trace:
+        allOf:
+        - $ref: '#/definitions/httpapi.AgentTraceDTO'
+        description: AgentTrace summarizes multi-agent routing when enabled.
       conversation_id:
         description: |-
           ConversationID identifies the conversation; send it back on the next
@@ -45,6 +129,7 @@ definitions:
         enum:
         - invalid_request
         - unauthorized
+        - forbidden
         - not_found
         - method_not_allowed
         - conversation_busy
@@ -190,6 +275,39 @@ definitions:
         example: https://contoh.co.id/csr
         type: string
     type: object
+  httpapi.OutreachJobAcceptedDTO:
+    properties:
+      job_id:
+        example: 3f9c9b1e-2f0a-4a3e-9b1a-6e4b6f0c1a2b
+        type: string
+      poll_url:
+        example: /api/v1/outreach/jobs/3f9c9b1e-2f0a-4a3e-9b1a-6e4b6f0c1a2b
+        type: string
+      status:
+        enum:
+        - pending
+        - running
+        - completed
+        - failed
+        example: pending
+        type: string
+    type: object
+  httpapi.OutreachJobStatusDTO:
+    properties:
+      error:
+        type: string
+      job_id:
+        type: string
+      result:
+        $ref: '#/definitions/httpapi.OutreachResponse'
+      status:
+        enum:
+        - pending
+        - running
+        - completed
+        - failed
+        type: string
+    type: object
   httpapi.OutreachProgramDTO:
     properties:
       description:
@@ -245,6 +363,12 @@ definitions:
     type: object
   httpapi.OutreachRequest:
     properties:
+      async:
+        description: |-
+          Async schedules the run in the background and returns 202 Accepted with
+          a poll URL instead of waiting for model calls to finish.
+        example: false
+        type: boolean
       emails:
         description: |-
           Emails asks for a draft email per company (the default). Set false
@@ -524,6 +648,95 @@ paths:
       summary: Send a message to the agent
       tags:
       - agent
+  /api/v1/csr/companies/{id}/status:
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: Company ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: New status
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/httpapi.CSRStatusUpdateRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/httpapi.CSRCompanyStatusDTO'
+        "400":
+          description: invalid_request
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "401":
+          description: unauthorized
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "403":
+          description: 'forbidden: missing csr:review scope'
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "404":
+          description: not_found
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "429":
+          description: rate_limited
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "500":
+          description: internal_error
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+      security:
+      - ApiKeyAuth: []
+      summary: Update a CSR company's human review status
+      tags:
+      - csr-review
+  /api/v1/csr/companies/new:
+    get:
+      parameters:
+      - description: Maximum companies to return (1-100, default 20)
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/httpapi.CSRCompanyReviewDTO'
+            type: array
+        "401":
+          description: unauthorized
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "403":
+          description: 'forbidden: missing csr:review scope'
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "429":
+          description: rate_limited
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "500":
+          description: internal_error
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+      security:
+      - ApiKeyAuth: []
+      summary: List CSR companies awaiting human review
+      tags:
+      - csr-review
   /api/v1/outreach:
     post:
       consumes:
@@ -549,6 +762,10 @@ paths:
           description: format docx
           schema:
             type: file
+        "202":
+          description: async true
+          schema:
+            $ref: '#/definitions/httpapi.OutreachJobAcceptedDTO'
         "400":
           description: 'invalid_request: malformed body, missing focus area, bad limit
             or format'
@@ -556,6 +773,10 @@ paths:
             $ref: '#/definitions/httpapi.ErrorResponse'
         "401":
           description: 'unauthorized: missing or invalid X-API-Key'
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "403":
+          description: 'forbidden: missing outreach scope'
           schema:
             $ref: '#/definitions/httpapi.ErrorResponse'
         "413":
@@ -585,6 +806,43 @@ paths:
       security:
       - ApiKeyAuth: []
       summary: Shortlist companies that may fund a program, with draft approach emails
+      tags:
+      - outreach
+  /api/v1/outreach/jobs/{id}:
+    get:
+      parameters:
+      - description: Job ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: 'Response format: json or docx'
+        in: query
+        name: format
+        type: string
+      produces:
+      - application/json
+      - application/vnd.openxmlformats-officedocument.wordprocessingml.document
+      responses:
+        "200":
+          description: format docx when completed
+          schema:
+            type: file
+        "401":
+          description: unauthorized
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "403":
+          description: forbidden
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+        "404":
+          description: not_found
+          schema:
+            $ref: '#/definitions/httpapi.ErrorResponse'
+      security:
+      - ApiKeyAuth: []
+      summary: Poll an async outreach job
       tags:
       - outreach
   /api/v1/outreach/programs:

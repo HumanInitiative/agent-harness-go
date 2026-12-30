@@ -63,7 +63,31 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ConversationID: out.ConversationID,
 		Reply:          out.Reply,
 		ToolCalls:      toToolCallDTOs(out.ToolCalls),
+		AgentTrace:     toAgentTraceDTO(out.AgentTrace),
 	})
+}
+
+func toAgentTraceDTO(t *agent.AgentTrace) *AgentTraceDTO {
+	if t == nil {
+		return nil
+	}
+	steps := make([]AgentTraceStepDTO, len(t.Steps))
+	for i, s := range t.Steps {
+		steps[i] = AgentTraceStepDTO{
+			Specialist:   s.Specialist,
+			Task:         s.Task,
+			ToolCalls:    s.ToolCalls,
+			DurationMS:   s.DurationMS,
+			InputTokens:  s.InputTokens,
+			OutputTokens: s.OutputTokens,
+		}
+	}
+	return &AgentTraceDTO{
+		Mode:       t.Mode,
+		Specialist: t.Specialist,
+		Reason:     t.Reason,
+		Steps:      steps,
+	}
 }
 
 // decode reads the chat request. It writes the error response itself and

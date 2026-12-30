@@ -37,7 +37,9 @@ import (
 	"github.com/HumanInitiative/agent-harness-go/internal/adapters/outbound/redisstore"
 	"github.com/HumanInitiative/agent-harness-go/internal/adapters/outbound/tools"
 	"github.com/HumanInitiative/agent-harness-go/internal/application/agent"
+	"github.com/HumanInitiative/agent-harness-go/internal/application/prospecting"
 	"github.com/HumanInitiative/agent-harness-go/internal/bootstrap"
+	"github.com/HumanInitiative/agent-harness-go/internal/platform/caller"
 	"github.com/HumanInitiative/agent-harness-go/internal/platform/config"
 	"github.com/HumanInitiative/agent-harness-go/internal/platform/logger"
 	"github.com/HumanInitiative/agent-harness-go/internal/ports/outbound"
@@ -74,6 +76,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("initialize model adapter: %w", err)
 	}
+	model.WithExtractModel(cfg.GenkitExtractorModel)
 
 	conversations, turns, closeState, err := newConversationState(ctx, cfg, log)
 	if err != nil {
@@ -81,13 +84,19 @@ func run() error {
 	}
 	defer closeState()
 
-	registeredTools := []outbound.ToolHandler{
+	generalTools := []outbound.ToolHandler{
 		tools.NewCurrentTimeTool(),
 		tools.NewCalculatorTool(),
 	}
+	registeredTools := append([]outbound.ToolHandler(nil), generalTools...)
+
 	// One set of web counters for everything the harness fetches and
 	// searches, logged periodically.
 	webMetrics := websearch.NewMetrics()
+	var (
+		webStack *bootstrap.WebStack
+		webTools []outbound.ToolHandler
+	)
 	if cfg.Web.Enabled {
 		web, err := bootstrap.NewWebStack(cfg.Web, bootstrap.WebStackOptions{
 			RespectRobots: cfg.Web.RespectRobotsOnFetch, Metrics: webMetrics,
@@ -95,15 +104,21 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("initialize web tools: %w", err)
 		}
+		webStack = &web
 		bootstrap.LogMetricsEvery(ctx, webMetrics, cfg.Web.MetricsLogInterval, log)
 		log.Info("web tools enabled", "providers", cfg.Web.Providers,
 			"respect_robots_on_fetch", cfg.Web.RespectRobotsOnFetch, "pdf", web.PDF)
-		registeredTools = append(registeredTools,
+		webTools = []outbound.ToolHandler{
 			tools.NewWebSearchTool(web.Router, nil),
 			tools.NewWebFetchTool(web.Fetcher),
-		)
+		}
+		registeredTools = append(registeredTools, webTools...)
 	}
-	var reports *httpapi.ReportHandler
+
+	var (
+		reports     *httpapi.ReportHandler
+		reportTools []outbound.ToolHandler
+	)
 	if cfg.Report.ToolsEnabled {
 		stack, err := bootstrap.NewReportStack(cfg.Report, model, log)
 		if err != nil {
@@ -112,11 +127,22 @@ func run() error {
 		if cfg.Report.APIURL == "" {
 			log.Warn("report feature enabled with built-in SAMPLE data, not real donations (set REPORT_API_URL)")
 		}
-		registeredTools = append(registeredTools, tools.NewReportFiguresTool(stack.Data))
+		reportTools = []outbound.ToolHandler{
+			tools.NewReportFiguresTool(stack.Data),
+			tools.NewDraftDonationReportTool(stack.Service),
+		}
+		registeredTools = append(registeredTools, reportTools...)
 		reports = httpapi.NewReportHandler(stack.Service, log)
 		log.Info("report endpoint enabled", "source", stack.Source, "formats", stack.Service.Formats())
 	}
-	var outreachHandler *httpapi.OutreachHandler
+
+	var (
+		outreachHandler *httpapi.OutreachHandler
+		csrReview       *httpapi.CSRReviewHandler
+		csrReadTools    []outbound.ToolHandler
+		setStatusTool   outbound.ToolHandler
+		listNewTool     outbound.ToolHandler
+	)
 	if cfg.CSR.ToolsEnabled {
 		profile, err := bootstrap.LoadInstitutionProfile(cfg.CSR)
 		if err != nil {
@@ -130,52 +156,141 @@ func run() error {
 		index := csr.NewIndex(store, profile, csr.IndexOptions{StaleAfter: cfg.CSR.StaleAfter})
 		checkCompany := tools.NewCheckCompanyTool(index, nil)
 		if cfg.CSR.OnDemandEnabled {
-			onDemand, err := bootstrap.NewOnDemand(cfg.Web, cfg.CSR, store, index, model, webMetrics, log)
-			if err != nil {
-				return fmt.Errorf("initialize CSR on-demand lookups: %w", err)
+			var onDemand *csr.OnDemand
+			if webStack != nil {
+				// Share the single WebStack cache/limiter while enforcing robots.txt.
+				onDemand = bootstrap.NewOnDemandWithStack(webStack.Fetcher.WithRespectRobots(true), webStack.Router, cfg.CSR, store, index, model, log)
+			} else {
+				onDemand, err = bootstrap.NewOnDemand(cfg.Web, cfg.CSR, store, index, model, webMetrics, log)
+				if err != nil {
+					return fmt.Errorf("initialize CSR on-demand lookups: %w", err)
+				}
 			}
 			checkCompany.WithLookup(onDemand)
+		}
+		listNewTool = tools.NewListNewCompaniesTool(store, nil)
+		csrReadTools = []outbound.ToolHandler{
+			tools.NewFindCSRProspectsTool(index, nil),
+			checkCompany,
+			listNewTool,
 		}
 		if cfg.Outreach.Enabled {
 			outreachService, err := bootstrap.NewOutreachService(cfg.Outreach, store, profile.MinConfidence, cfg.CSR.StaleAfter, model, log)
 			if err != nil {
 				return fmt.Errorf("initialize outreach: %w", err)
 			}
-			outreachHandler = httpapi.NewOutreachHandler(outreachService, log)
+			outreachJobs := prospecting.NewJobManager(outreachService)
+			defer outreachJobs.Close()
+			outreachHandler = httpapi.NewOutreachHandler(outreachService, log).WithJobs(outreachJobs)
+			csrReadTools = append(csrReadTools, tools.NewShortlistFundersTool(outreachService))
 			catalog, _ := outreachService.Catalog(ctx)
 			log.Info("outreach endpoint enabled", "formats", outreachService.Formats(), "catalog_programs", len(catalog),
 				"cost_estimate", cfg.Outreach.InputRupiahPerMillion > 0 || cfg.Outreach.OutputRupiahPerMillion > 0)
 		}
 		log.Info("CSR tools enabled", "db", cfg.CSR.DBPath, "on_demand", cfg.CSR.OnDemandEnabled)
-		registeredTools = append(registeredTools,
-			tools.NewFindCSRProspectsTool(index, nil),
-			checkCompany,
-			tools.NewListNewCompaniesTool(store, nil),
-		)
-		if len(cfg.CSR.ReviewerKeyIDs) > 0 {
-			registeredTools = append(registeredTools, tools.NewSetCompanyStatusTool(store, cfg.CSR.ReviewerKeyIDs, log))
+		registeredTools = append(registeredTools, csrReadTools...)
+
+		reviewers := effectiveReviewerKeyIDs(cfg)
+		if len(reviewers) > 0 {
+			csrReview = httpapi.NewCSRReviewHandler(store, log)
+			confirmStore := tools.NewConfirmationStore(nil)
+			setStatusTool = tools.NewSetCompanyStatusTool(store, reviewers, log).WithConfirmation(confirmStore)
+			registeredTools = append(registeredTools, setStatusTool)
 		}
 	}
 
 	service, err := agent.NewService(model, conversations, turns, registeredTools, agent.Config{
-		SystemPrompt:    cfg.SystemPrompt,
-		MaxToolTurns:    cfg.MaxToolTurns,
-		HistoryWindow:   cfg.HistoryWindow,
-		MaxMessageChars: cfg.MaxMessageChars,
+		SystemPrompt:        cfg.SystemPrompt,
+		MaxToolTurns:        cfg.MaxToolTurns,
+		HistoryWindow:       cfg.HistoryWindow,
+		MaxMessageChars:     cfg.MaxMessageChars,
+		MaxToolCallsPerTurn: cfg.MaxToolCallsPerTurn,
+		MaxTotalToolCalls:   cfg.MaxTotalToolCalls,
 	}, log)
 	if err != nil {
 		return fmt.Errorf("initialize agent service: %w", err)
 	}
+	if cfg.MultiAgentEnabled {
+		specialists := []agent.Specialist{
+			{
+				Name:         "general",
+				Description:  "Pertanyaan umum, waktu saat ini, perhitungan matematika, atau klarifikasi ringan tanpa akses web maupun data internal.",
+				SystemPrompt: cfg.SystemPrompt,
+				Tools:        generalTools,
+				MaxToolTurns: cfg.MaxToolTurns,
+				MaxToolCalls: cfg.MaxToolCallsPerTurn,
+			},
+		}
+		if len(webTools) > 0 {
+			specialists = append(specialists, agent.Specialist{
+				Name:           "web_research",
+				Description:    "Pencarian dan pembacaan halaman web publik atau PDF eksternal.",
+				SystemPrompt:   cfg.SystemPrompt,
+				Tools:          webTools,
+				MaxToolTurns:   cfg.MaxToolTurns,
+				MaxToolCalls:   cfg.MaxToolCallsPerTurn,
+				RequiredScope:  caller.ScopeChat,
+				AllowWebEgress: true,
+			})
+		}
+		if len(reportTools) > 0 {
+			specialists = append(specialists, agent.Specialist{
+				Name:                "reporting",
+				Description:         "Membaca angka donasi dan menyusun draf laporan donasi dari dokumen kegiatan internal.",
+				SystemPrompt:        cfg.SystemPrompt,
+				Tools:               reportTools,
+				MaxToolTurns:        cfg.MaxToolTurns,
+				MaxToolCalls:        cfg.MaxToolCallsPerTurn,
+				RequiredScope:       caller.ScopeReports,
+				AccessesPrivateData: true,
+			})
+		}
+		if len(csrReadTools) > 0 {
+			specialists = append(specialists, agent.Specialist{
+				Name:                "csr_prospecting",
+				Description:         "Mencari calon mitra CSR di indeks lokal, memeriksa profil perusahaan, daftar perusahaan baru, dan membuat shortlist pendana.",
+				SystemPrompt:        cfg.SystemPrompt,
+				Tools:               csrReadTools,
+				MaxToolTurns:        cfg.MaxToolTurns,
+				MaxToolCalls:        cfg.MaxToolCallsPerTurn,
+				RequiredScope:       caller.ScopeOutreach,
+				AccessesPrivateData: true,
+			})
+		}
+		if setStatusTool != nil {
+			specialists = append(specialists, agent.Specialist{
+				Name:                "csr_review",
+				Description:         "Melihat antrean review dan mengubah status verifikasi perusahaan CSR setelah konfirmasi eksplisit manusia.",
+				SystemPrompt:        cfg.SystemPrompt,
+				Tools:               []outbound.ToolHandler{listNewTool, setStatusTool},
+				MaxToolTurns:        cfg.MaxToolTurns,
+				MaxToolCalls:        cfg.MaxToolCallsPerTurn,
+				RequiredScope:       caller.ScopeCSRReview,
+				AccessesPrivateData: true,
+				MutatesState:        true,
+			})
+		}
+		if _, err := service.WithSpecialists(cfg.GenkitRouterModel, specialists...); err != nil {
+			return fmt.Errorf("initialize multi-agent specialists: %w", err)
+		}
+		log.Info("multi-agent routing enabled", "router_model", cfg.GenkitRouterModel, "specialists", len(specialists))
+	}
 
 	router, err := httpapi.NewRouter(httpapi.NewChatHandler(service, log), log, httpapi.RouterConfig{
-		RequestTimeout:     cfg.RequestTimeout,
-		MaxRequestBytes:    cfg.MaxRequestBytes,
-		SwaggerEnabled:     cfg.SwaggerEnabled,
-		APIKeys:            cfg.APIKeys,
-		RateLimitPerMinute: cfg.RateLimitPerMinute,
-		RateLimitBurst:     cfg.RateLimitBurst,
-		Reports:            reports,
-		Outreach:           outreachHandler,
+		RequestTimeout:           cfg.RequestTimeout,
+		MaxRequestBytes:          cfg.MaxRequestBytes,
+		SwaggerEnabled:           cfg.SwaggerEnabled,
+		APIKeys:                  cfg.APIKeys,
+		APIKeyScopes:             cfg.APIKeyScopes,
+		ReviewerKeyIDs:           cfg.CSR.ReviewerKeyIDs,
+		TrustedProxyCIDRs:        cfg.TrustedProxyCIDRs,
+		RateLimitPerMinute:       cfg.RateLimitPerMinute,
+		RateLimitBurst:           cfg.RateLimitBurst,
+		UnauthRateLimitPerMinute: cfg.UnauthRateLimitPerMinute,
+		UnauthRateLimitBurst:     cfg.UnauthRateLimitBurst,
+		Reports:                  reports,
+		Outreach:                 outreachHandler,
+		CSRReview:                csrReview,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize router: %w", err)
@@ -281,4 +396,28 @@ func newConversationState(ctx context.Context, cfg config.Config, log *slog.Logg
 	}
 	log.Info("conversation state in redis", "key_prefix", cfg.RedisKeyPrefix)
 	return store, guard, closeRedis, nil
+}
+
+func effectiveReviewerKeyIDs(cfg config.Config) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(id string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, id := range cfg.CSR.ReviewerKeyIDs {
+		add(id)
+	}
+	for id, scopes := range cfg.APIKeyScopes {
+		for _, s := range scopes {
+			if s == caller.ScopeCSRReview || s == caller.ScopeAll {
+				add(id)
+				break
+			}
+		}
+	}
+	return out
 }

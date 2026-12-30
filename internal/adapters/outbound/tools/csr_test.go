@@ -130,8 +130,9 @@ func TestFindCSRProspects_EmptyIndexAndValidation(t *testing.T) {
 	if _, err := NewFindCSRProspectsTool(&fakeIndex{}, fixedNow).Execute(context.Background(), json.RawMessage(`{"region":"`+strings.Repeat("x", 101)+`"}`)); err == nil {
 		t.Fatal("oversized filter must be rejected")
 	}
-	if _, err := NewFindCSRProspectsTool(&fakeIndex{err: errors.New("db locked")}, fixedNow).Execute(context.Background(), nil); err == nil {
-		t.Fatal("index errors must surface")
+	if _, err := NewFindCSRProspectsTool(&fakeIndex{err: errors.New("sqlite /var/lib/csr/csr.db: db locked")}, fixedNow).Execute(context.Background(), nil); err == nil ||
+		strings.Contains(err.Error(), "/var/lib/csr") || strings.Contains(err.Error(), "sqlite") {
+		t.Fatalf("index errors must be sanitized, got %v", err)
 	}
 }
 

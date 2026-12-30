@@ -13,3 +13,27 @@ func TestKeyID(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestScopesAndClientIP(t *testing.T) {
+	ctx := context.Background()
+	if !HasScope(ctx, "") || HasScope(ctx, ScopeChat) || Scopes(ctx) != nil {
+		t.Fatal("empty context should have no scopes")
+	}
+	orig := []string{ScopeChat, ScopeReports}
+	ctx = WithScopes(ctx, orig)
+	orig[0] = ScopeAll // must not mutate stored copy
+	if !HasScope(ctx, ScopeChat) || !HasScope(ctx, ScopeReports) || HasScope(ctx, ScopeCSRReview) {
+		t.Fatalf("unexpected scopes: %v", Scopes(ctx))
+	}
+	got := Scopes(ctx)
+	got[0] = ScopeAll
+	if HasScope(ctx, ScopeCSRReview) {
+		t.Fatal("Scopes must return a defensive copy")
+	}
+	if !HasScope(WithScopes(context.Background(), []string{ScopeAll}), ScopeCSRReview) {
+		t.Fatal("wildcard scope must satisfy any scope")
+	}
+	if ClientIP(ctx) != "" || ClientIP(WithClientIP(ctx, "203.0.113.7")) != "203.0.113.7" {
+		t.Fatal("unexpected client IP handling")
+	}
+}

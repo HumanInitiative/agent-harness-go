@@ -44,6 +44,7 @@ spec:
             app.kubernetes.io/name: agent-harness
             app.kubernetes.io/component: csr-crawl
         spec:
+          automountServiceAccountToken: false
           restartPolicy: Never
           securityContext:
             runAsNonRoot: true
@@ -66,8 +67,11 @@ spec:
               image: agent-harness-go:latest
               command: ["/usr/local/bin/csrctl", "crawl"]
               envFrom:
+                # Use a dedicated least-privilege secret containing only crawler
+                # settings (GEMINI_API_KEY, SEARXNG_URL, CSR_*, WEB_*), never
+                # API_KEYS, REPORT_API_KEY, REDIS_URL, or SEARXNG_SECRET.
                 - secretRef:
-                    name: agent-harness-env
+                    name: csr-crawler-env
               volumeMounts:
                 - name: csr-data
                   mountPath: /app/data

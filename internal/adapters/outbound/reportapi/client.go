@@ -175,6 +175,9 @@ type documentJSON struct {
 // List implements outbound.ActivityDocuments: it lists the program's
 // documents, downloads them and extracts their text.
 func (c *Client) List(ctx context.Context, programID string, names []string) ([]report.Document, error) {
+	if !report.ValidProgramID(programID) {
+		return nil, fmt.Errorf("activity documents: invalid program id %q", programID)
+	}
 	body, status, err := c.get(ctx, c.programURL(programID, "documents"), maxJSONBytes)
 	if err != nil {
 		return nil, fmt.Errorf("activity documents: %w", err)

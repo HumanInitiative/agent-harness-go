@@ -19,16 +19,18 @@ type Document struct {
 
 var (
 	idNumberPattern = regexp.MustCompile(`\b\d{16}\b`)
+	taxIDPattern    = regexp.MustCompile(`\b\d{2}\.\d{3}\.\d{3}\.\d-\d{3}\.\d{3}\b`)
 	emailPattern    = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	phonePattern    = regexp.MustCompile(`(?:\+62|\b0)8[\d \-]{8,13}\d`)
+	phonePattern    = regexp.MustCompile(`(?:\+?62|\b0)8[\d \-]{8,13}\d`)
+	landlinePattern = regexp.MustCompile(`(?:\+62[\s-]?|\b\(?0)[2-7]\d\)?[\s-]\d{3,4}[\s-]?\d{3,4}\b`)
 	numberPattern   = regexp.MustCompile(`\d(?:[\d.,]*\d)?`)
 )
 
-// MaskPersonalData replaces national ID numbers, email addresses and
-// mobile phone numbers with placeholders and reports how many it replaced.
-// Names cannot be found reliably, so this is a safety net for contact
-// details, not an anonymiser: it runs before document text goes to the
-// model.
+// MaskPersonalData replaces national ID numbers, tax IDs (NPWP), email
+// addresses, mobile numbers, and landlines with placeholders and reports how
+// many it replaced. Names cannot be found reliably, so this is a safety net
+// for contact details, not an anonymiser: it runs before document text goes
+// to the model.
 func MaskPersonalData(text string) (string, int) {
 	n := 0
 	mask := func(re *regexp.Regexp, placeholder string) {
@@ -38,8 +40,10 @@ func MaskPersonalData(text string) (string, int) {
 		})
 	}
 	mask(idNumberPattern, "[id-number]")
+	mask(taxIDPattern, "[tax-id]")
 	mask(emailPattern, "[email]")
 	mask(phonePattern, "[phone]")
+	mask(landlinePattern, "[phone]")
 	return text, n
 }
 

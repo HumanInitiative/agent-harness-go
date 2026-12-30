@@ -2,6 +2,7 @@ package csr
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -197,8 +198,24 @@ func (c *Crawler) CrawlCompany(ctx context.Context, company Company) (CrawlRepor
 	return c.crawlCompany(ctx, company)
 }
 
+func randomLockHolder(prefix string) string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s-%s", prefix, hex.EncodeToString(b[:]))
+}
+
 func (c *Crawler) crawlCompany(ctx context.Context, company Company) (CrawlReport, error) {
 	var report CrawlReport
+	lockName := fmt.Sprintf("company:%d", company.ID)
+	holder := randomLockHolder("crawl")
+	if err := c.store.AcquireLock(ctx, lockName, holder, 15*time.Minute); err != nil {
+		return report, err
+	}
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = c.store.ReleaseLock(rctx, lockName, holder)
+	}()
 	now := c.opts.Now()
 
 	pages, err := c.store.Pages(ctx, company.ID)

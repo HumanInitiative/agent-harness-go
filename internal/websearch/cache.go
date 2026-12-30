@@ -10,20 +10,24 @@ import (
 // recently used entry is evicted, so memory stays bounded no matter how
 // many distinct queries or URLs are seen.
 type Cache[V any] struct {
-	ttl     time.Duration
-	max     int
-	now     func() time.Time
-	metrics *Metrics
-	name    string
+	ttl      time.Duration
+	max      int
+	maxBytes int64
+	sizeOf   func(V) int64
+	now      func() time.Time
+	metrics  *Metrics
+	name     string
 
-	mu    sync.Mutex
-	items map[string]*list.Element
-	order *list.List // front = most recently used
+	mu         sync.Mutex
+	items      map[string]*list.Element
+	order      *list.List // front = most recently used
+	totalBytes int64
 }
 
 type cacheEntry[V any] struct {
 	key     string
 	value   V
+	size    int64
 	expires time.Time
 }
 
@@ -31,6 +35,13 @@ type cacheEntry[V any] struct {
 // be nil (time.Now); metrics may be nil. name labels the cache's hit/miss
 // counters.
 func NewCache[V any](name string, ttl time.Duration, max int, now func() time.Time, metrics *Metrics) *Cache[V] {
+	return NewBoundedCache[V](name, ttl, max, 0, nil, now, metrics)
+}
+
+// NewBoundedCache returns a cache bounded by both entry count and approximate
+// total byte size (when maxBytes > 0 and sizeOf != nil). Single entries larger
+// than maxBytes/4 are not cached so one giant document cannot thrash the cache.
+func NewBoundedCache[V any](name string, ttl time.Duration, max int, maxBytes int64, sizeOf func(V) int64, now func() time.Time, metrics *Metrics) *Cache[V] {
 	if now == nil {
 		now = time.Now
 	}
@@ -38,7 +49,7 @@ func NewCache[V any](name string, ttl time.Duration, max int, now func() time.Ti
 		max = 1
 	}
 	return &Cache[V]{
-		ttl: ttl, max: max, now: now, metrics: metrics, name: name,
+		ttl: ttl, max: max, maxBytes: maxBytes, sizeOf: sizeOf, now: now, metrics: metrics, name: name,
 		items: make(map[string]*list.Element), order: list.New(),
 	}
 }
@@ -58,6 +69,7 @@ func (c *Cache[V]) Get(key string) (V, bool) {
 	if c.now().After(e.expires) {
 		c.order.Remove(elem)
 		delete(c.items, key)
+		c.totalBytes -= e.size
 		c.metrics.Inc("cache." + c.name + ".miss")
 		return zero, false
 	}
@@ -66,23 +78,40 @@ func (c *Cache[V]) Get(key string) (V, bool) {
 	return e.value, true
 }
 
-// Set stores value under key, evicting the least recently used entry if the
-// cache is full.
+// Set stores value under key, evicting the least recently used entries if the
+// cache is full by count or byte budget.
 func (c *Cache[V]) Set(key string, value V) {
+	var sz int64
+	if c.maxBytes > 0 && c.sizeOf != nil {
+		sz = max(c.sizeOf(value), 0)
+		if sz > c.maxBytes/4 {
+			return
+		}
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	expires := c.now().Add(c.ttl)
 	if elem, ok := c.items[key]; ok {
 		e := elem.Value.(*cacheEntry[V])
-		e.value, e.expires = value, expires
+		c.totalBytes = c.totalBytes - e.size + sz
+		e.value, e.size, e.expires = value, sz, expires
 		c.order.MoveToFront(elem)
+		c.evictOverflow()
 		return
 	}
-	for c.order.Len() >= c.max {
+	c.items[key] = c.order.PushFront(&cacheEntry[V]{key: key, value: value, size: sz, expires: expires})
+	c.totalBytes += sz
+	c.evictOverflow()
+}
+
+func (c *Cache[V]) evictOverflow() {
+	for c.order.Len() > c.max || (c.maxBytes > 0 && c.totalBytes > c.maxBytes && c.order.Len() > 0) {
 		oldest := c.order.Back()
 		c.order.Remove(oldest)
-		delete(c.items, oldest.Value.(*cacheEntry[V]).key)
+		e := oldest.Value.(*cacheEntry[V])
+		delete(c.items, e.key)
+		c.totalBytes -= e.size
 	}
-	c.items[key] = c.order.PushFront(&cacheEntry[V]{key: key, value: value, expires: expires})
 }

@@ -15,6 +15,10 @@ var (
 	// ErrToolTurnLimit means the model kept requesting tools until
 	// GenerateRequest.MaxTurns was exhausted without producing an answer.
 	ErrToolTurnLimit = errors.New("tool call turn limit exceeded")
+
+	// ErrToolCallLimit means the request exceeded its configured tool-call
+	// budget.
+	ErrToolCallLimit = errors.New("tool call budget exceeded")
 )
 
 // ModelUnavailableError carries the provider's suggested retry delay, when

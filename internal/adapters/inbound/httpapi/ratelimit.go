@@ -9,7 +9,11 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
+
+	"github.com/HumanInitiative/agent-harness-go/internal/platform/caller"
 )
+
+const maxTrackedIPs = 10_000
 
 // RateLimiter applies a token-bucket limit per API key, so one client
 // cannot exhaust the model budget or capacity that other clients share.
@@ -64,4 +68,120 @@ func (l *RateLimiter) limiterFor(key string) *rate.Limiter {
 		l.limiters[key] = lim
 	}
 	return lim
+}
+
+type ipBucket struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
+// IPRateLimiter applies a bounded per-IP token-bucket limit for public routes
+// and failed authentication attempts.
+type IPRateLimiter struct {
+	every time.Duration
+	burst int
+	maxIP int
+	now   func() time.Time
+
+	mu      sync.Mutex
+	buckets map[string]*ipBucket
+}
+
+// NewIPRateLimiter builds a bounded per-IP rate limiter (at most 10,000 IPs).
+func NewIPRateLimiter(perMinute, burst int) (*IPRateLimiter, error) {
+	if perMinute < 1 || burst < 1 {
+		return nil, errors.New("httpapi: IP rate limit and burst must both be >= 1")
+	}
+	return &IPRateLimiter{
+		every:   time.Minute / time.Duration(perMinute),
+		burst:   burst,
+		maxIP:   maxTrackedIPs,
+		now:     time.Now,
+		buckets: make(map[string]*ipBucket),
+	}, nil
+}
+
+// Allow reports whether ip may proceed, or returns the delay before retrying.
+func (l *IPRateLimiter) Allow(ip string) (bool, time.Duration) {
+	now := l.now()
+	l.mu.Lock()
+	b, ok := l.buckets[ip]
+	if !ok {
+		if len(l.buckets) >= l.maxIP {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, entry := range l.buckets {
+				if oldestKey == "" || entry.lastSeen.Before(oldestTime) {
+					oldestKey, oldestTime = k, entry.lastSeen
+				}
+			}
+			if oldestKey != "" {
+				delete(l.buckets, oldestKey)
+			}
+		}
+		b = &ipBucket{limiter: rate.NewLimiter(rate.Every(l.every), l.burst)}
+		l.buckets[ip] = b
+	}
+	b.lastSeen = now
+	lim := b.limiter
+	l.mu.Unlock()
+
+	res := lim.ReserveN(now, 1)
+	if delay := res.DelayFrom(now); delay > 0 {
+		res.CancelAt(now)
+		return false, delay
+	}
+	return true, 0
+}
+
+// Middleware rejects over-limit requests from one client IP with 429.
+func (l *IPRateLimiter) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip := caller.ClientIP(r.Context())
+		if ip == "" {
+			ip = remoteHost(r.RemoteAddr)
+		}
+		if ok, delay := l.Allow(ip); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(delay.Seconds()))))
+			writeError(w, r, http.StatusTooManyRequests, codeRateLimited, "rate limit exceeded, retry later")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ConcurrencyLimiter caps simultaneous expensive operations per key.
+type ConcurrencyLimiter struct {
+	maxPerKey int
+	mu        sync.Mutex
+	active    map[string]int
+}
+
+// NewConcurrencyLimiter builds a limiter allowing at most maxPerKey active calls.
+func NewConcurrencyLimiter(maxPerKey int) *ConcurrencyLimiter {
+	if maxPerKey < 1 {
+		maxPerKey = 1
+	}
+	return &ConcurrencyLimiter{maxPerKey: maxPerKey, active: make(map[string]int)}
+}
+
+// TryAcquire reserves one slot for key, returning a release function on success.
+func (c *ConcurrencyLimiter) TryAcquire(key string) (func(), bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active[key] >= c.maxPerKey {
+		return nil, false
+	}
+	c.active[key]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			c.active[key]--
+			if c.active[key] <= 0 {
+				delete(c.active, key)
+			}
+			c.mu.Unlock()
+		})
+	}, true
 }

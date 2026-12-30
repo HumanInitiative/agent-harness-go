@@ -21,18 +21,28 @@ import (
 type GenerateRequest struct {
 	// SystemPrompt sets the assistant's persona/instructions for this call.
 	SystemPrompt string
+	// Model optionally overrides the adapter's default model reference for
+	// this call (e.g. a lighter router model).
+	Model string
 	// Messages is the conversation to answer, oldest first, ending with the
 	// user's latest message.
 	Messages []conversation.Message
 	// Tools lists every tool the model may call during this turn. An empty
 	// slice means plain text generation with no tool calling.
 	Tools []ToolHandler
+	// OutputSchema optionally constrains the model response to a JSON object
+	// matching this schema map.
+	OutputSchema map[string]any
 	// MaxTurns bounds the respond<->act loop: how many rounds of tool calls
 	// the model may make before it must produce a final answer. Must be at
 	// least 1; implementations reject anything lower instead of silently
 	// substituting a default, so the one source of truth for this limit is
 	// the caller's configuration.
 	MaxTurns int
+	// MaxToolCalls optionally caps the total number of individual tool
+	// invocations made during this Generate call (0 means no per-call cap;
+	// any context budget still applies).
+	MaxToolCalls int
 }
 
 // ToolCallRecord is an audit trail entry for one tool invocation the model
@@ -68,9 +78,9 @@ type GenerateResponse struct {
 	Output string
 	// ToolCalls records every tool invocation made while producing Output.
 	ToolCalls []ToolCallRecord
-	// Usage is the token count the provider reported. It is exact for a
-	// call without tools; with tools it covers the final model turn only.
-	// Zero when the provider reported nothing.
+	// Usage is the cumulative token count reported by the provider across
+	// every model turn made during this Generate call. Zero when the
+	// provider reported nothing.
 	Usage Usage
 }
 

@@ -35,7 +35,16 @@ services:
       # The CSR index (SQLite), shared with `csrctl` runs.
       - csr-data:/app/data
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=256M,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1g
     depends_on:
       searxng:
         condition: service_healthy
@@ -52,12 +61,45 @@ services:
     image: agent-harness:local
     entrypoint: ["/usr/local/bin/csrctl"]
     command: ["schedule", "-at", "02:00", "-tz", "Asia/Jakarta"]
-    env_file: ../.env
+    # Explicit least-privilege env: do not pass API_KEYS, REPORT_API_KEY,
+    # REDIS_URL, or SEARXNG_SECRET to the crawler process.
     environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GENKIT_MODEL: ${GENKIT_MODEL:-googleai/gemini-flash-latest}
+      GENKIT_EXTRACTOR_MODEL: ${GENKIT_EXTRACTOR_MODEL:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
       SEARXNG_URL: http://searxng:8080
       WEB_SEARCH_PROVIDERS: searxng,duckduckgo
+      WEB_SEARCH_LANGUAGE: ${WEB_SEARCH_LANGUAGE:-id}
+      WEB_USER_AGENT: ${WEB_USER_AGENT:-HumanInitiativeBot/1.0 (+https://github.com/HumanInitiative/agent-harness-go)}
+      WEB_FETCH_TIMEOUT_SECONDS: ${WEB_FETCH_TIMEOUT_SECONDS:-15}
+      WEB_MAX_BODY_BYTES: ${WEB_MAX_BODY_BYTES:-5242880}
+      WEB_MAX_PDF_BYTES: ${WEB_MAX_PDF_BYTES:-20971520}
+      CSR_DB_PATH: ${CSR_DB_PATH:-/app/data/csr.db}
+      CSR_INSTITUTION_PROFILE: ${CSR_INSTITUTION_PROFILE:-config/institution-profile.yaml}
+      CSR_STALE_AFTER_DAYS: ${CSR_STALE_AFTER_DAYS:-120}
+      CSR_CRAWL_WORKERS: ${CSR_CRAWL_WORKERS:-4}
+      CSR_CRAWL_COMPANIES_PER_RUN: ${CSR_CRAWL_COMPANIES_PER_RUN:-100}
+      CSR_CRAWL_MAX_RUN_MINUTES: ${CSR_CRAWL_MAX_RUN_MINUTES:-180}
+      CSR_CRAWL_DOMAIN_INTERVAL_SECONDS: ${CSR_CRAWL_DOMAIN_INTERVAL_SECONDS:-5}
+      CSR_CRAWL_SEARCH_INTERVAL_SECONDS: ${CSR_CRAWL_SEARCH_INTERVAL_SECONDS:-6}
+      CSR_DISCOVERY_ENABLED: ${CSR_DISCOVERY_ENABLED:-false}
+      CSR_DISCOVERY_CONFIG: ${CSR_DISCOVERY_CONFIG:-config/discovery.yaml}
+      CSR_CRAWL_MAX_PDF_BYTES: ${CSR_CRAWL_MAX_PDF_BYTES:-157286400}
+      CSR_CRAWL_PDF_TIMEOUT_SECONDS: ${CSR_CRAWL_PDF_TIMEOUT_SECONDS:-300}
     volumes:
       - csr-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=768M,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1536m
     depends_on:
       searxng:
         condition: service_healthy

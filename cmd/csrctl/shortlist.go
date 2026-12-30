@@ -138,12 +138,25 @@ func writeRatingSheet(out io.Writer, candidates []outreach.Candidate) error {
 			progs = append(progs, p.Name)
 		}
 		_ = w.Write([]string{
-			fmt.Sprint(i + 1), fmt.Sprint(c.CompanyID), c.Name, fmt.Sprint(c.Score), reviewLabel(c), dataLabel(c),
-			c.ProposalChannel, strings.Join(c.Reasons, " | "), strings.Join(progs, " | "), "", "",
+			fmt.Sprint(i + 1), fmt.Sprint(c.CompanyID), safeCSVCell(c.Name), fmt.Sprint(c.Score), reviewLabel(c), dataLabel(c),
+			safeCSVCell(c.ProposalChannel), safeCSVCell(strings.Join(c.Reasons, " | ")), safeCSVCell(strings.Join(progs, " | ")), "", "",
 		})
 	}
 	w.Flush()
 	return w.Error()
+}
+
+// safeCSVCell neutralizes spreadsheet formula injection (CWE-1236) for
+// text cells written into CSV rating sheets.
+func safeCSVCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
 }
 
 func reviewLabel(c outreach.Candidate) string {

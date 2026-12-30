@@ -394,10 +394,12 @@ func verify(raw rawExtraction, c Company, shown []shownSource) Extraction {
 		value, _ := stringValue(rc.Value)
 		if reason := channelProblem(value, c.Domain, BrandTokens(c.Name)); reason != "" {
 			ex.Dropped = append(ex.Dropped, fmt.Sprintf("proposal_channel %q: %s", value, reason))
-		} else if ids := cite(rc.Evidence); len(ids) > 0 {
-			ex.Profile.ProposalChannel = &Claim{Value: value, EvidenceIDs: ids}
-		} else {
+		} else if ids := cite(rc.Evidence); len(ids) == 0 {
 			ex.Dropped = append(ex.Dropped, fmt.Sprintf("proposal_channel %q: no verified evidence", value))
+		} else if chHost := channelHost(value); chHost != "" && !OnDomain(chHost, c.Domain) && !citedOnDomain(ex.Evidence, ids, c.Domain) {
+			ex.Dropped = append(ex.Dropped, fmt.Sprintf("proposal_channel %q: off-domain proposal_channel must be cited on the company's own domain", value))
+		} else {
+			ex.Profile.ProposalChannel = &Claim{Value: value, EvidenceIDs: ids}
 		}
 	}
 	if rc := raw.SeekingPartners; rc != nil {
@@ -553,19 +555,67 @@ func appearsIn(excerpt, text string) bool {
 	return strings.Contains(words(text), " "+e+" ")
 }
 
+var thirdPartyChannelHosts = []string{
+	"gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "live.com", "icloud.com",
+	"proton.me", "protonmail.com", "bit.ly", "tinyurl.com", "t.co", "forms.gle",
+	"docs.google.com", "linktr.ee", "wa.me", "t.me",
+}
+
+func isThirdPartyChannelHost(host string) bool {
+	host = HostKey(host)
+	for _, h := range thirdPartyChannelHosts {
+		if host == h || strings.HasSuffix(host, "."+h) {
+			return true
+		}
+	}
+	return false
+}
+
+func channelHost(value string) string {
+	value = strings.TrimSpace(value)
+	if addr, err := mail.ParseAddress(value); err == nil && !strings.Contains(value, "://") {
+		if at := strings.LastIndex(addr.Address, "@"); at >= 0 {
+			return addr.Address[at+1:]
+		}
+		return ""
+	}
+	if u, err := url.Parse(value); err == nil {
+		return u.Hostname()
+	}
+	return ""
+}
+
+func citedOnDomain(evidence []Evidence, ids []int64, domain string) bool {
+	for _, id := range ids {
+		if int(id) < 0 || int(id) >= len(evidence) {
+			continue
+		}
+		if u, err := url.Parse(evidence[id].URL); err == nil && OnDomain(u.Hostname(), domain) {
+			return true
+		}
+	}
+	return false
+}
+
 // channelProblem returns why a proposal channel may not be stored, or "".
-// Only official business channels are kept: an email address on the
+// Only official business channels are kept: a bare email address on the
 // company's own domain (or a site carrying its brand), or an http(s) URL on
-// such a site. Personal addresses, free-mail accounts, social media
-// accounts and phone numbers are refused.
+// such a site. Display-name spoofing, free-mail accounts, URL shorteners,
+// social media accounts, embedded URL credentials and phone numbers are refused.
 func channelProblem(value, domain string, brands []string) string {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "empty"
 	}
 	if addr, err := mail.ParseAddress(value); err == nil && !strings.Contains(value, "://") {
+		if addr.Name != "" || addr.Address != value {
+			return "email must be a bare address without display name"
+		}
 		at := strings.LastIndex(addr.Address, "@")
 		host := addr.Address[at+1:]
+		if isThirdPartyChannelHost(host) || blockedHost(host) {
+			return "free-mail or third-party email host, not an official channel"
+		}
 		if !OnDomain(host, domain) && !hostHasBrand(host, brands) {
 			return "email is not on the company's own domain"
 		}
@@ -575,7 +625,10 @@ func channelProblem(value, domain string, brands []string) string {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "not an email address or web URL"
 	}
-	if blockedHost(u.Hostname()) {
+	if u.User != nil {
+		return "URL must not contain embedded credentials"
+	}
+	if blockedHost(u.Hostname()) || isThirdPartyChannelHost(u.Hostname()) {
 		return "social media or third-party site, not an official channel"
 	}
 	if !OnDomain(u.Hostname(), domain) && !hostHasBrand(u.Hostname(), brands) {

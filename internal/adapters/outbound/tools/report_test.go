@@ -78,7 +78,8 @@ func TestReportFiguresTool_Execute_DistrustsTheSource(t *testing.T) {
 		!strings.Contains(err.Error(), "unusable") {
 		t.Fatalf("invalid figures must be refused, got %v", err)
 	}
-	if _, err := NewReportFiguresTool(failingSource{}).Execute(context.Background(), args); err == nil {
-		t.Fatal("source errors must surface")
+	if _, err := NewReportFiguresTool(failingSource{}).Execute(context.Background(), args); err == nil ||
+		!strings.Contains(err.Error(), "temporarily unavailable") || strings.Contains(err.Error(), "upstream down") {
+		t.Fatalf("source errors must be sanitized, got %v", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/HumanInitiative/agent-harness-go/internal/domain/conversation"
@@ -63,18 +64,24 @@ func (s *Service) writeNarratives(ctx context.Context, f report.Figures, docs []
 	return nil, used, fmt.Errorf("%w: %v", ErrNarrativeRejected, lastErr)
 }
 
+var (
+	documentTagPattern = regexp.MustCompile(`(?i)<\s*(/?)\s*document`)
+	docNameReplacer    = strings.NewReplacer("\r", " ", "\n", " ", "<", "", ">", "")
+)
+
 func buildPrompt(f report.Figures, docs []report.Document) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Program: %s\nPeriod: %s to %s\n\n", f.Program.Name,
+	fmt.Fprintf(&b, "Program: %s\nPeriod: %s to %s\n\n", docNameReplacer.Replace(f.Program.Name),
 		f.Period.From.Format("2006-01-02"), f.Period.To.Format("2006-01-02"))
 	b.WriteString("Figures (already in the report; do not change them):\n")
 	fmt.Fprintf(&b, "- Funds received: %s\n- Funds disbursed: %s\n- Balance: %s\n- Beneficiaries: %d\n\n",
 		report.FormatRupiah(f.TotalReceived()), report.FormatRupiah(f.TotalDisbursed()),
 		report.FormatRupiah(f.Balance()), f.TotalBeneficiaries())
 	for _, d := range docs {
-		// A document must not be able to close its own tag.
-		text := strings.ReplaceAll(d.Text, "</document", "< /document")
-		fmt.Fprintf(&b, "<document name=%q>\n%s\n</document>\n\n", d.Name, text)
+		// A document must not be able to close or spoof its wrapper tag regardless of case or spacing.
+		text := documentTagPattern.ReplaceAllString(d.Text, "&lt;${1}document")
+		name := docNameReplacer.Replace(d.Name)
+		fmt.Fprintf(&b, "<document name=%q>\n%s\n</document>\n\n", name, text)
 	}
 	b.WriteString("Write the two sections now.")
 	return b.String()

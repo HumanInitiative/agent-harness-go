@@ -76,6 +76,14 @@ func TestFigures_Errors(t *testing.T) {
 	if _, err := c.Figures(context.Background(), report.Request{}); err == nil {
 		t.Error("invalid request must fail before any call")
 	}
+	for _, badID := range []string{"..", ".", "../admin", "a/b"} {
+		if _, err := c.Figures(context.Background(), q1(badID)); err == nil {
+			t.Errorf("traversal program id %q must fail before any call", badID)
+		}
+		if _, err := c.List(context.Background(), badID, nil); err == nil {
+			t.Errorf("List traversal program id %q must fail before any call", badID)
+		}
+	}
 
 	wrongKey := newClient(t, mock(t, "k"), "nope")
 	if _, err := wrongKey.Figures(context.Background(), q1("pangan-jakarta")); err == nil || !strings.Contains(err.Error(), "rejected the API key") {
@@ -117,10 +125,10 @@ func TestFigures_SendsTheKeyAndTheDates(t *testing.T) {
 		mu.Unlock()
 		http.NotFound(w, r)
 	})
-	_, _ = newClient(t, h, "the-key").Figures(context.Background(), q1("a b/c"))
+	_, _ = newClient(t, h, "the-key").Figures(context.Background(), q1("program-1_a"))
 	mu.Lock()
 	defer mu.Unlock()
-	if gotKey != "the-key" || gotQuery != "from=2026-01-01&to=2026-03-31" || gotPath != "/v1/programs/a%20b%2Fc/report-data" {
+	if gotKey != "the-key" || gotQuery != "from=2026-01-01&to=2026-03-31" || gotPath != "/v1/programs/program-1_a/report-data" {
 		t.Errorf("key=%q query=%q path=%q", gotKey, gotQuery, gotPath)
 	}
 }

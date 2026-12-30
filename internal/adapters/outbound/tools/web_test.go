@@ -84,6 +84,14 @@ func TestWebSearchTool_ProviderOutageIsExplained(t *testing.T) {
 	}
 }
 
+func TestWebSearchTool_SanitizesUpstreamError(t *testing.T) {
+	s := &fakeSearcher{err: fmt.Errorf("http://internal.searx:8080/search?secret=topsecret: dial refused")}
+	_, err := NewWebSearchTool(s, fixedNow).Execute(context.Background(), json.RawMessage(`{"query":"x"}`))
+	if err == nil || strings.Contains(err.Error(), "topsecret") || strings.Contains(err.Error(), "internal.searx") {
+		t.Fatalf("upstream error leaked internal details: %v", err)
+	}
+}
+
 func TestWebFetchTool_TruncatesAndWraps(t *testing.T) {
 	page := websearch.Page{
 		FinalURL:  "https://contoh.co.id/csr",

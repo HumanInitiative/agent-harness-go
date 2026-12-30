@@ -49,9 +49,11 @@ type FetcherOptions struct {
 	Guard Guard
 	// DomainRatePerSecond spaces out requests per domain. Default 1.
 	DomainRatePerSecond float64
-	// CacheTTL and CacheSize configure the page cache. Defaults 30m, 500.
-	CacheTTL  time.Duration
-	CacheSize int
+	// CacheTTL, CacheSize and CacheMaxBytes configure the page cache.
+	// Defaults: 30m, 500 entries, 64 MiB total.
+	CacheTTL      time.Duration
+	CacheSize     int
+	CacheMaxBytes int64
 	// PDF extracts text from PDFs; nil means PDFs return ErrPDFUnavailable.
 	PDF PDFExtractor
 	// Now returns the current time; nil means time.Now.
@@ -62,12 +64,28 @@ type FetcherOptions struct {
 // Fetcher downloads web pages safely and reduces them to text. It is safe
 // for concurrent use.
 type Fetcher struct {
-	opts    FetcherOptions
-	client  *http.Client
-	robots  *RobotsChecker
-	limiter *DomainLimiter
-	cache   *Cache[Page]
-	log     *slog.Logger
+	opts         FetcherOptions
+	transport    *http.Transport
+	robotsClient *http.Client
+	robots       *RobotsChecker
+	limiter      *DomainLimiter
+	cache        *Cache[Page]
+	log          *slog.Logger
+}
+
+const defaultCacheMaxBytes = 64 << 20
+
+func pageSizeBytes(p Page) int64 {
+	return int64(len(p.Content) + len(p.Title) + len(p.URL) + len(p.FinalURL) + len(p.Links)*128)
+}
+
+// WithRespectRobots returns a Fetcher that shares this Fetcher's transport,
+// cache, domain limiter, robots cache, and metrics while overriding whether
+// robots.txt violations abort the fetch.
+func (f *Fetcher) WithRespectRobots(respect bool) *Fetcher {
+	clone := *f
+	clone.opts.RespectRobots = respect
+	return &clone
 }
 
 // NewFetcher builds a Fetcher whose HTTP client can only ever connect to
@@ -100,29 +118,33 @@ func NewFetcher(opts FetcherOptions, log *slog.Logger) (*Fetcher, error) {
 	if opts.CacheSize <= 0 {
 		opts.CacheSize = 500
 	}
+	if opts.CacheMaxBytes <= 0 {
+		opts.CacheMaxBytes = defaultCacheMaxBytes
+	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
 
-	f := &Fetcher{
-		opts:    opts,
-		limiter: NewDomainLimiter(opts.DomainRatePerSecond, opts.Now),
-		cache:   NewCache[Page]("page", opts.CacheTTL, opts.CacheSize, opts.Now, opts.Metrics),
-		log:     log,
+	transport := &http.Transport{
+		// No proxy: a proxy would make the dial-time IP check meaningless.
+		Proxy:                 nil,
+		DialContext:           opts.Guard.DialContext(opts.Timeout),
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: opts.Timeout,
+		MaxIdleConnsPerHost:   2,
+		IdleConnTimeout:       60 * time.Second,
+		ForceAttemptHTTP2:     true,
 	}
-	// No client-wide Timeout: it would also cap PDF downloads. Each request
-	// gets a deadline through its context instead (see fetch).
-	f.client = &http.Client{
-		Transport: &http.Transport{
-			// No proxy: a proxy would make the dial-time IP check meaningless.
-			Proxy:                 nil,
-			DialContext:           opts.Guard.DialContext(opts.Timeout),
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: opts.Timeout,
-			MaxIdleConnsPerHost:   2,
-			IdleConnTimeout:       60 * time.Second,
-			ForceAttemptHTTP2:     true,
-		},
+	f := &Fetcher{
+		opts:      opts,
+		transport: transport,
+		limiter:   NewDomainLimiter(opts.DomainRatePerSecond, opts.Now),
+		cache:     NewBoundedCache[Page]("page", opts.CacheTTL, opts.CacheSize, opts.CacheMaxBytes, pageSizeBytes, opts.Now, opts.Metrics),
+		log:       log,
+	}
+	// Separate client for robots.txt so redirect-time robots checks never recurse.
+	f.robotsClient = &http.Client{
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= opts.MaxRedirects {
 				return fmt.Errorf("websearch: stopped after %d redirects", opts.MaxRedirects)
@@ -257,7 +279,8 @@ func (f *Fetcher) fetchWithin(ctx context.Context, u *url.URL, v Validators, ext
 		req.Header.Set("If-Modified-Since", v.LastModified)
 	}
 
-	resp, err := f.clientWithFreshCookies().Do(req)
+	client := f.clientWithFreshCookies()
+	resp, err := client.Do(req)
 	if err != nil {
 		return Page{}, fmt.Errorf("websearch: fetch %s: %w", u, err)
 	}
@@ -369,15 +392,44 @@ func (f *Fetcher) readPDF(ctx context.Context, body io.Reader, contentLength int
 	return text, n, err
 }
 
-// clientWithFreshCookies returns the guarded client with an empty cookie jar
-// for one fetch. Some sites (WAFs, consent and language redirects) set a
-// cookie and redirect to the same URL; without a jar that becomes a redirect
-// loop. A fresh jar per fetch carries no state between fetches or sites.
+// clientWithFreshCookies returns a guarded client with an empty cookie jar
+// for one fetch. Each redirect hop is re-validated for SSRF, domain rate
+// limiting, and robots.txt.
 func (f *Fetcher) clientWithFreshCookies() *http.Client {
 	jar, _ := cookiejar.New(nil) // never fails with nil options
-	c := *f.client
-	c.Jar = jar
-	return &c
+	return &http.Client{
+		Transport: f.transport,
+		Jar:       jar,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= f.opts.MaxRedirects {
+				return fmt.Errorf("websearch: stopped after %d redirects", f.opts.MaxRedirects)
+			}
+			if err := f.opts.Guard.CheckURL(req.URL); err != nil {
+				return err
+			}
+			prev := via[len(via)-1].URL
+			if !strings.EqualFold(prev.Hostname(), req.URL.Hostname()) {
+				if err := f.limiter.Wait(req.Context(), req.URL.Hostname()); err != nil {
+					return err
+				}
+			}
+			if !strings.EqualFold(prev.Host, req.URL.Host) || prev.Path != req.URL.Path {
+				allowed, err := f.robots.Allowed(req.Context(), req.URL)
+				if err != nil {
+					return err
+				}
+				if !allowed {
+					f.opts.Metrics.Inc("fetch.robots_disallowed")
+					if f.opts.RespectRobots {
+						return fmt.Errorf("%w: %s", ErrNotAllowedByRobots, req.URL.String())
+					}
+					f.log.WarnContext(req.Context(), "robots.txt disallows redirect target; fetching anyway because the fetch is agent-initiated",
+						"url", req.URL.String())
+				}
+			}
+			return nil
+		},
+	}
 }
 
 // Sitemaps returns the sitemap URLs declared (Sitemap: lines) in the
@@ -409,7 +461,10 @@ func (f *Fetcher) fetchRobots(ctx context.Context, robotsURL string) (int, []byt
 		return 0, nil, err
 	}
 	req.Header.Set("User-Agent", f.opts.UserAgent)
-	resp, err := f.clientWithFreshCookies().Do(req)
+	jar, _ := cookiejar.New(nil)
+	client := *f.robotsClient
+	client.Jar = jar
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}

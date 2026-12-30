@@ -52,8 +52,15 @@ func NewOnDemand(web config.WebConfig, cfg config.CSRConfig, store *csr.Store, i
 	if err != nil {
 		return nil, err
 	}
-	resolver := csr.NewResolver(store, stack.Fetcher, stack.Router, csr.ResolveOptions{}, log)
-	crawler := csr.NewCrawler(store, resolver, stack.Fetcher, csr.NewProfileExtractor(extractor, log),
+	return NewOnDemandWithStack(stack.Fetcher, stack.Router, cfg, store, index, extractor, log), nil
+}
+
+// NewOnDemandWithStack builds on-demand lookups reusing an existing fetcher
+// and search router (callers should pass fetcher.WithRespectRobots(true)).
+func NewOnDemandWithStack(fetcher *websearch.Fetcher, router *websearch.Router, cfg config.CSRConfig,
+	store *csr.Store, index *csr.Index, extractor csr.Extractor, log *slog.Logger) *csr.OnDemand {
+	resolver := csr.NewResolver(store, fetcher, router, csr.ResolveOptions{}, log)
+	crawler := csr.NewCrawler(store, resolver, fetcher, csr.NewProfileExtractor(extractor, log),
 		csr.CrawlOptions{Workers: 1, PagesPerCompany: 3}, log)
-	return csr.NewOnDemand(store, crawler, index, csr.OnDemandOptions{Budget: cfg.OnDemandTimeout, PerHour: cfg.OnDemandPerHour}, log), nil
+	return csr.NewOnDemand(store, crawler, index, csr.OnDemandOptions{Budget: cfg.OnDemandTimeout, PerHour: cfg.OnDemandPerHour}, log)
 }

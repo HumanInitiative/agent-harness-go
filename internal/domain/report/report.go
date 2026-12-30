@@ -10,9 +10,17 @@ package report
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
+
+// programIDPattern accepts safe opaque program identifiers (no dots, slashes,
+// whitespace, or path traversal sequences like "..").
+var programIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+// ValidProgramID reports whether id is a safe program identifier.
+func ValidProgramID(id string) bool { return programIDPattern.MatchString(id) }
 
 // Request selects what a report is about.
 type Request struct {
@@ -24,6 +32,9 @@ type Request struct {
 func (r Request) Validate() error {
 	if strings.TrimSpace(r.ProgramID) == "" {
 		return errors.New("program id is required")
+	}
+	if !ValidProgramID(r.ProgramID) {
+		return errors.New("program id must be 1-64 characters of letters, digits, '-' or '_'")
 	}
 	return r.Period.Validate()
 }

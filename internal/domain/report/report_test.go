@@ -178,6 +178,13 @@ func TestRequestValidate(t *testing.T) {
 		t.Error("blank program id must fail")
 	}
 	bad = ok
+	for _, id := range []string{"..", ".", "../admin", "a/b", "a b", "-bad"} {
+		bad.ProgramID = id
+		if bad.Validate() == nil {
+			t.Errorf("unsafe program id %q must fail", id)
+		}
+	}
+	bad = ok
 	bad.Period.From = time.Time{}
 	if bad.Validate() == nil {
 		t.Error("unset start must fail")
@@ -215,6 +222,20 @@ func TestMaskPersonalData(t *testing.T) {
 	}
 	if !strings.Contains(got, "Rp 1.250.000") {
 		t.Errorf("amounts must survive masking: %s", got)
+	}
+
+	extra := "NPWP 12.345.678.9-012.345, WA 6281234567890, Telp (021) 555-1234, tanggal 2026-01-01, dana Rp 1.250.000."
+	masked, count := report.MaskPersonalData(extra)
+	if count != 3 {
+		t.Errorf("masked %d extra items, want 3: %s", count, masked)
+	}
+	for _, leaked := range []string{"12.345.678.9-012.345", "6281234567890", "555-1234"} {
+		if strings.Contains(masked, leaked) {
+			t.Errorf("%q leaked: %s", leaked, masked)
+		}
+	}
+	if !strings.Contains(masked, "2026-01-01") || !strings.Contains(masked, "Rp 1.250.000") {
+		t.Errorf("dates and currency must survive masking: %s", masked)
 	}
 }
 

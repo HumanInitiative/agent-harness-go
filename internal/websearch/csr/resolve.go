@@ -181,6 +181,11 @@ func (d *Resolver) Resolve(ctx context.Context, c Company) (ResolveResult, error
 		if err != nil {
 			return res, err
 		}
+		if cd.via == ViaSearch {
+			if u, parseErr := url.Parse(cd.url); parseErr == nil && !OnDomain(u.Hostname(), res.Domain) {
+				_ = d.store.AddReviewNote(ctx, c.ID, fmt.Sprintf("rute dari pencarian berada di luar domain resmi (%s): periksa sebelum mempercayai kanal proposalnya", HostKey(u.Hostname())))
+			}
+		}
 		res.Found[cd.via]++
 		res.Pages = append(res.Pages, Page{ID: id, CompanyID: c.ID, URL: cd.url, Kind: cd.kind, DiscoveredVia: cd.via, Score: cd.score, State: PageActive})
 	}

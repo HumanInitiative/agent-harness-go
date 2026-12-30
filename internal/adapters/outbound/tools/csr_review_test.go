@@ -95,3 +95,56 @@ func TestSetCompanyStatus_OnlyReviewerKeysAndAudited(t *testing.T) {
 		t.Fatal("the description must keep the model from acting on content")
 	}
 }
+
+func TestSetCompanyStatus_TwoStepConfirmation(t *testing.T) {
+	s, id := reviewStore(t)
+	now := fixedNow()
+	confirm := NewConfirmationStore(func() time.Time { return now })
+	tool := NewSetCompanyStatusTool(s, []string{"aaaaaaaaaaaa", "bbbbbbbbbbbb"}, slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))).
+		WithConfirmation(confirm)
+	ctxA := caller.WithKeyID(context.Background(), "aaaaaaaaaaaa")
+	ctxB := caller.WithKeyID(context.Background(), "bbbbbbbbbbbb")
+
+	// Step 1: no token returns prompt with token and does not mutate DB.
+	out, err := tool.Execute(ctxA, json.RawMessage(`{"company_id":1,"status":"verified"}`))
+	if err != nil || !strings.Contains(out, "confirmation_token=") {
+		t.Fatalf("step 1: out=%q err=%v", out, err)
+	}
+	if c, _ := s.Company(context.Background(), id); c.Status != csr.StatusNew {
+		t.Fatalf("status changed before confirmation: %s", c.Status)
+	}
+	_, rest, _ := strings.Cut(out, `confirmation_token="`)
+	token, _, _ := strings.Cut(rest, `"`)
+	if len(token) != 32 {
+		t.Fatalf("unexpected token %q", token)
+	}
+
+	// Cross-key and status-tamper attempts fail without consuming valid token.
+	if _, err := tool.Execute(ctxB, json.RawMessage(`{"company_id":1,"status":"verified","confirmation_token":"`+token+`"}`)); err == nil {
+		t.Fatal("cross-key token must fail")
+	}
+	if _, err := tool.Execute(ctxA, json.RawMessage(`{"company_id":1,"status":"excluded","confirmation_token":"`+token+`"}`)); err == nil {
+		t.Fatal("tampered status must fail")
+	}
+
+	// Step 2: valid confirmation applies change.
+	if _, err := tool.Execute(ctxA, json.RawMessage(`{"company_id":1,"status":"verified","confirmation_token":"`+token+`"}`)); err != nil {
+		t.Fatalf("step 2: %v", err)
+	}
+	if c, _ := s.Company(context.Background(), id); c.Status != csr.StatusVerified {
+		t.Fatalf("status not updated: %s", c.Status)
+	}
+	// Replay fails.
+	if _, err := tool.Execute(ctxA, json.RawMessage(`{"company_id":1,"status":"verified","confirmation_token":"`+token+`"}`)); err == nil {
+		t.Fatal("replayed token must fail")
+	}
+
+	// Expired token fails.
+	out, _ = tool.Execute(ctxA, json.RawMessage(`{"company_id":1,"status":"excluded"}`))
+	_, rest, _ = strings.Cut(out, `confirmation_token="`)
+	expired, _, _ := strings.Cut(rest, `"`)
+	now = now.Add(6 * time.Minute)
+	if _, err := tool.Execute(ctxA, json.RawMessage(`{"company_id":1,"status":"excluded","confirmation_token":"`+expired+`"}`)); err == nil {
+		t.Fatal("expired token must fail")
+	}
+}

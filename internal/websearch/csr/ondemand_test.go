@@ -81,3 +81,18 @@ func TestOnDemand_UnfinishedLookupIsLeftForTheCrawl(t *testing.T) {
 		t.Fatalf("the company must stay due for the scheduled crawl: %+v", due)
 	}
 }
+
+func TestOnDemand_DefersWhenCrawlLockIsHeld(t *testing.T) {
+	f, od := newOnDemandFixture(t, OnDemandOptions{})
+	ctx := context.Background()
+	if err := f.store.AcquireLock(ctx, "crawl", "scheduled", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	res, err := od.LookUp(ctx, "PT Contoh Energi Tbk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Started || res.Complete || f.extractor.calls != 0 {
+		t.Fatalf("on-demand must defer while scheduled crawl holds lock: %+v, calls=%d", res, f.extractor.calls)
+	}
+}
